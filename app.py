@@ -9,7 +9,7 @@ app.secret_key = E("SECRET_KEY") or secrets.token_hex(32)
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SECURE=True,
                   SESSION_COOKIE_SAMESITE="Strict", PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
                   MAX_CONTENT_LENGTH=64 * 1024)
-MARTIAN = "https://platform.cypherxbot.space/api/v1"
+MARTIAN = (E("MARTIAN_BASE_URL") or "https://platform.cypherxbot.space/api/v1").strip().strip("\"'").rstrip("/")
 TECHLAND = "https://techland-stk.vercel.app/api/v1"
 
 class Fail(Exception):
@@ -20,7 +20,7 @@ def on_fail(e): return jsonify(error=e.msg), e.code
 
 def why(e):
     url = getattr(getattr(e, "request", None), "url", "") or ""
-    name = "Martian Host" if "cypherxbot" in url else "TechLand payments" if "techland" in url else "A service"
+    name = "Martian Host" if url.startswith(MARTIAN) else "TechLand payments" if "techland" in url else "A service"
     kind = "took too long to answer" if isinstance(e, requests.Timeout) else "could not be reached"
     return f"{name} {kind} ({type(e).__name__})."
 
