@@ -64,29 +64,30 @@ def body(): return request.get_json(silent=True) or {}
 
 def bot_info(bid):
     """Repo, Node version and setting NAMES of one bot (values are never kept). Cached 1 hour."""
-    info = load(f"info:{bid}")
+    info = load(f"info2:{bid}")
     if info: return info
     res = martian("GET", f"/bots/{bid}")
     cfg = find(res, "config", "envVars", "env") or []
     keys = list(cfg) if isinstance(cfg, dict) else [c.get("key") for c in cfg if isinstance(c, dict)]
-    repo = str(find(res, "repoUrl", "repositoryUrl", "githubUrl", "repo_url", "repository") or "")
-    info = {"repo": repo if repo.startswith("https://github.com/") else "", "keys": [k for k in keys if k],
+    info = {"repo": github_url(res), "keys": [k for k in keys if k],
             "node": str(find(res, "nodeVersion", "node_version") or "24"),
             "description": str(find(res, "description") or "")}
-    db("SET", f"info:{bid}", json.dumps(info), "EX", 3600)
+    db("SET", f"info2:{bid}", json.dumps(info), "EX", 3600)
     return info
 
 def catalog():
     """Every bot on the Martian Host account, except copies that visitors bought."""
-    rows = load("catalog")
+    rows = load("catalog2")
     if rows is None:
         sold, rows, partial = set(db("SMEMBERS", "sold") or []), [], False
         for b in bot_list():
             bid, name = str(find(b, "id", "_id")), find(b, "name", "botName")
             if name in sold: continue
             try: rows.append({"id": bid, "name": name, **bot_info(bid)})
-            except Fail: partial = True
-        db("SET", "catalog", json.dumps(rows), "EX", 60 if partial else 600)
+            except Fail:
+                partial = True
+                rows.append({"id": bid, "name": name, "repo": "", "keys": [], "node": "24", "description": ""})
+        db("SET", "catalog2", json.dumps(rows), "EX", 60 if partial else 600)
     saved = load("settings") or {}
     default = int(E("BOT_PRICE") or 100)
     return [{**r, "price": default, **saved.get(r["id"], {})} for r in rows]
@@ -94,8 +95,8 @@ def catalog():
 def templates():
     seen, out = set(), []
     for t in catalog():
-        if t["repo"] and not t.get("hidden") and t["repo"] not in seen:
-            seen.add(t["repo"]); out.append(t)
+        if not t.get("hidden") and (not t["repo"] or t["repo"] not in seen):
+            seen.add(t["repo"]); out.append({**t, "available": bool(t["repo"])})
     return out
 
 def find(obj, *names):
@@ -110,9 +111,24 @@ def find(obj, *names):
             if got is not None: return got
 
 def bot_list():
-    data = martian("GET", "/bots")
-    if isinstance(data, list): return data
-    return data.get("bots") or data.get("data") or []
+    def rows(x):
+        if isinstance(x, list): return [i for i in x if isinstance(i, dict)]
+        if isinstance(x, dict):
+            for v in x.values():
+                got = rows(v)
+                if got: return got
+        return []
+    return rows(martian("GET", "/bots"))
+
+def github_url(record):
+    named = find(record, "repoUrl", "repositoryUrl", "githubUrl", "repo_url", "gitUrl", "repository", "repo", "source")
+    def strip(x):
+        if isinstance(x, dict): return {k: strip(v) for k, v in x.items() if k not in ("config", "envVars", "env")}
+        return [strip(v) for v in x] if isinstance(x, list) else x
+    for text in (json.dumps(named), json.dumps(strip(record))):
+        m = re.search(r"github\.com[/:]([\w.-]+/[\w.-]+)", text)
+        if m: return "https://github.com/" + m.group(1).removesuffix(".git")
+    return ""
 
 # ---------- deploy after payment ----------
 def deploy(order):
@@ -152,13 +168,13 @@ def home(): return render_template("index.html")
 
 @app.get("/api/templates")
 def list_templates():
-    return jsonify([{k: t[k] for k in ("id", "name", "description", "price", "keys")} for t in templates()])
+    return jsonify([{k: t[k] for k in ("id", "name", "description", "price", "keys", "available")} for t in templates()])
 
 @app.post("/api/pay")
 def pay():
     limit("pay", 5, 600)
     d = body()
-    t = next((t for t in templates() if t["id"] == d.get("template")), None)
+    t = next((t for t in templates() if t["id"] == d.get("template") and t["available"]), None)
     name = re.sub(r"[^a-z0-9-]", "", str(d.get("botName", "")).lower())[:20]
     phone = re.sub(r"[\s-]", "", str(d.get("phone", "")))
     if not t or len(name) < 3: raise Fail("Pick a bot and a name of at least 3 letters or numbers.")
@@ -228,13 +244,14 @@ def admin_page(): return render_template("admin.html")
 
 @app.post("/api/admin/login")
 def login():
-    limit("login", 5, 900)
+    limit("login", 10, 900)
     d = body()
     ok = all(E(env) and hmac.compare_digest(str(d.get(f, "")).encode(), E(env).encode())
              for f, env in (("username", "ADMIN_USERNAME"), ("password", "ADMIN_PASSWORD")))
     if not ok or not E("SECRET_KEY"): raise Fail("Wrong login, or admin variables are not set.", 401)
     session.permanent = True
     session["admin"] = True
+    db("DEL", "rl:login:" + request.headers.get("x-real-ip", request.remote_addr))
     return jsonify(ok=True)
 
 @app.post("/api/admin/<action>")
@@ -244,12 +261,18 @@ def admin(action):
     if action == "data":
         ids = db("LRANGE", "orders", 0, 49) or []
         orders = [{"id": i, **public(o)} for i in ids if (o := load("order:" + i))]
-        try:
-            account = martian("GET", "/account")
-            bots = [{"id": find(b, "id", "_id"), "name": find(b, "name", "botName"),
-                     "status": find(b, "status")} for b in bot_list()]
-        except Fail as e: account, bots = {"error": e.msg}, []
-        return jsonify(catalog=catalog(), orders=orders, bots=bots, credits=find(account, "credits", "spendableCredits", "error"))
+        errors, account, bots, items = [], {}, [], []
+        def attempt(fn, fallback):
+            try: return fn()
+            except (Fail, requests.RequestException) as e:
+                errors.append(getattr(e, "msg", "Martian Host did not respond."))
+                return fallback
+        account = attempt(lambda: martian("GET", "/account"), {})
+        bots = attempt(lambda: [{"id": find(x, "id", "_id"), "name": find(x, "name", "botName"),
+                                 "status": find(x, "status")} for x in bot_list()], [])
+        items = attempt(catalog, [])
+        return jsonify(catalog=items, orders=orders, bots=bots, errors=sorted(set(errors)),
+                       credits=find(account, "credits", "spendableCredits"))
     if action in ("price", "repo", "hide", "show"):
         saved = load("settings") or {}
         item = saved.setdefault(str(d.get("id")), {})
@@ -262,9 +285,17 @@ def admin(action):
             item["repo"] = value
         else: item["hidden"] = action == "hide"
         save("settings", saved)
+    elif action == "fields":
+        def shape(x):
+            if isinstance(x, dict): return {k: shape(v) for k, v in x.items() if k not in ("config", "envVars", "env")}
+            if isinstance(x, list): return [shape(x[0])] if x else []
+            return type(x).__name__
+        first = bot_list()[:1]
+        detail = martian("GET", f"/bots/{find(first[0], 'id', '_id')}") if first else None
+        return jsonify(text=json.dumps({"list": shape(first), "detail": shape(detail)}, indent=1))
     elif action == "refresh":
-        for r in load("catalog") or []: db("DEL", "info:" + r["id"])
-        db("DEL", "catalog")
+        for r in load("catalog2") or []: db("DEL", "info2:" + r["id"])
+        db("DEL", "catalog2")
     elif action == "retry":
         order = load("order:" + str(d.get("id")))
         if not order or order["status"] != "deploy_failed": raise Fail("Only failed deploys can be retried.")
