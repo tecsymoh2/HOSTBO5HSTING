@@ -21,12 +21,18 @@ def on_fail(e): return jsonify(error=e.msg), e.code
 @app.errorhandler(requests.RequestException)
 def on_net(e): return jsonify(error="A service did not respond. Try again shortly."), 502
 
+def clean(name): return (E(name) or "").strip().strip("\"'")
+
 def db(*cmd):
-    url = E("UPSTASH_REDIS_REST_URL") or E("KV_REST_API_URL")
-    tok = E("UPSTASH_REDIS_REST_TOKEN") or E("KV_REST_API_TOKEN")
-    if not url or not tok: raise Fail("Storage is not configured.", 500)
-    r = requests.post(url, json=list(cmd), headers={"Authorization": "Bearer " + tok}, timeout=10)
-    r.raise_for_status()
+    url = clean("UPSTASH_REDIS_REST_URL") or clean("KV_REST_API_URL")
+    tok = clean("UPSTASH_REDIS_REST_TOKEN") or clean("KV_REST_API_TOKEN")
+    if not url or not tok: raise Fail("Redis variables are missing in Vercel.", 500)
+    if not url.startswith("https://"): raise Fail("The Redis URL must be the REST URL starting with https://", 500)
+    try:
+        r = requests.post(url, json=list(cmd), headers={"Authorization": "Bearer " + tok}, timeout=10)
+    except requests.RequestException:
+        raise Fail("Cannot reach Redis. Check UPSTASH_REDIS_REST_URL and that the database exists.", 502)
+    if not r.ok: raise Fail(f"Redis refused the request ({r.status_code}). Check UPSTASH_REDIS_REST_TOKEN.", 502)
     return r.json().get("result")
 
 def load(key):
