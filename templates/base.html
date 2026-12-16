@@ -10,7 +10,7 @@ pre{white-space:pre-wrap;word-break:break-word;max-height:320px;overflow:auto}
 </style>{% block style %}{% endblock %}</head><body>
 <script>
 const $=id=>document.getElementById(id);
-async function api(url,data){const r=await fetch(url,data===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});const j=await r.json().catch(()=>({}));if(!r.ok)throw Error(j.error||"Request failed");return j}
+async function api(url,data){const r=await fetch(url,data===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});const j=await r.json().catch(()=>({}));if(!r.ok)throw Error(j.error||`Request failed (status ${r.status})`);return j}
 function el(tag,text,parent){const e=document.createElement(tag);e.textContent=text||"";if(parent)parent.append(e);return e}
 </script>
 {% block main %}{% endblock %}</body></html>
