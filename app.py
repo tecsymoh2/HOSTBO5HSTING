@@ -9,7 +9,8 @@ app.secret_key = E("SECRET_KEY") or secrets.token_hex(32)
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SECURE=True,
                   SESSION_COOKIE_SAMESITE="Strict", PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
                   MAX_CONTENT_LENGTH=64 * 1024)
-MARTIAN = (E("MARTIAN_BASE_URL") or "https://platform.cypherxbot.space/api/v1").strip().strip("\"'").rstrip("/")
+MARTIAN = (E("MARTIAN_BASE_URL") or "https://platform.cypherx.store").strip().strip("\"'").rstrip("/")
+if not MARTIAN.endswith("/api/v1"): MARTIAN += "/api/v1"
 TECHLAND = "https://techland-stk.vercel.app/api/v1"
 
 class Fail(Exception):
@@ -26,6 +27,23 @@ def why(e):
 
 @app.errorhandler(requests.RequestException)
 def on_net(e): return jsonify(error=why(e)), 502
+
+@app.errorhandler(Exception)
+def on_crash(e):
+    from werkzeug.exceptions import HTTPException
+    if isinstance(e, HTTPException): return e
+    app.logger.exception(e)
+    return jsonify(error=f"Server error: {type(e).__name__}. See the Vercel logs."), 500
+
+@app.get("/api/health")
+def health():
+    out = {v: bool(clean(v)) for v in ("MARTIAN_API_KEY", "TECHLAND_KEY", "ADMIN_USERNAME", "ADMIN_PASSWORD", "SECRET_KEY")}
+    for name, check in (("redis", lambda: db("PING")), ("martian", lambda: martian("GET", "/account"))):
+        try: check(); out[name] = "ok"
+        except Fail as e: out[name] = e.msg
+        except Exception as e: out[name] = why(e) if isinstance(e, requests.RequestException) else type(e).__name__
+    out["martian_address"] = MARTIAN
+    return jsonify(out)
 
 def clean(name): return (E(name) or "").strip().strip("\"'")
 
@@ -51,7 +69,9 @@ def call(base, key, method, path, **kw):
     r = requests.request(method, base + path, timeout=20,
                          headers={"Authorization": "Bearer " + E(key, ""), **kw.pop("headers", {})}, **kw)
     try: data = r.json()
-    except ValueError: data = {"raw": r.text[:2000]}
+    except ValueError:
+        name = "Martian Host" if base == MARTIAN else "TechLand"
+        raise Fail(f"{name} sent a web page instead of data (status {r.status_code}). Check the API address.", 502)
     if not r.ok:
         msg = data.get("error") or data.get("message") if isinstance(data, dict) else None
         raise Fail(str(msg or f"Request failed ({r.status_code})"), 502)
@@ -85,11 +105,14 @@ def catalog():
     """Every bot on the Martian Host account, except copies that visitors bought."""
     rows = load("catalog2")
     if rows is None:
-        sold, rows, partial = set(db("SMEMBERS", "sold") or []), [], False
+        sold, rows, partial, start = set(db("SMEMBERS", "sold") or []), [], False, time.time()
         for b in bot_list():
             bid, name = str(find(b, "id", "_id")), find(b, "name", "botName")
             if name in sold: continue
-            try: rows.append({"id": bid, "name": name, **bot_info(bid)})
+            try:
+                # stop fetching details before Vercel times out; the rest load on the next visit
+                if time.time() - start > 25: raise Fail("Still loading")
+                rows.append({"id": bid, "name": name, **bot_info(bid)})
             except (Fail, requests.RequestException):
                 partial = True
                 rows.append({"id": bid, "name": name, "repo": "", "keys": [], "node": "24", "description": ""})
@@ -252,7 +275,7 @@ def admin_page(): return render_template("admin.html")
 def login():
     limit("login", 10, 900)
     d = body()
-    ok = all(E(env) and hmac.compare_digest(str(d.get(f, "")).encode(), E(env).encode())
+    ok = all(clean(env) and hmac.compare_digest(str(d.get(f, "")).strip().encode(), clean(env).encode())
              for f, env in (("username", "ADMIN_USERNAME"), ("password", "ADMIN_PASSWORD")))
     if not ok or not E("SECRET_KEY"): raise Fail("Wrong login, or admin variables are not set.", 401)
     session.permanent = True
