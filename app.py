@@ -28,12 +28,18 @@ def why(e):
 @app.errorhandler(requests.RequestException)
 def on_net(e): return jsonify(error=why(e)), 502
 
+def where(e):
+    """Error type and the place in this file, without the message (it could contain a secret)."""
+    import traceback
+    spots = [f"{f.name} line {f.lineno}" for f in traceback.extract_tb(e.__traceback__) if f.filename == __file__]
+    return type(e).__name__ + (f" in {spots[-1]}" if spots else "")
+
 @app.errorhandler(Exception)
 def on_crash(e):
     from werkzeug.exceptions import HTTPException
     if isinstance(e, HTTPException): return e
     app.logger.exception(e)
-    return jsonify(error=f"Server error: {type(e).__name__}. See the Vercel logs."), 500
+    return jsonify(error=f"Server error: {where(e)}."), 500
 
 @app.get("/api/health")
 def health():
@@ -41,7 +47,7 @@ def health():
     for name, check in (("redis", lambda: db("PING")), ("martian", lambda: martian("GET", "/account"))):
         try: check(); out[name] = "ok"
         except Fail as e: out[name] = e.msg
-        except Exception as e: out[name] = why(e) if isinstance(e, requests.RequestException) else type(e).__name__
+        except Exception as e: out[name] = why(e) if isinstance(e, requests.RequestException) else where(e)
     out["martian_address"] = MARTIAN
     return jsonify(out)
 
@@ -51,7 +57,11 @@ def db(*cmd):
     url = clean("UPSTASH_REDIS_REST_URL") or clean("KV_REST_API_URL")
     tok = clean("UPSTASH_REDIS_REST_TOKEN") or clean("KV_REST_API_TOKEN")
     if not url or not tok: raise Fail("Redis variables are missing in Vercel.", 500)
-    if not url.startswith("https://"): raise Fail("The Redis URL must be the REST URL starting with https://", 500)
+    url = url.rstrip("/")
+    if not re.fullmatch(r"https://[A-Za-z0-9.-]+", url):
+        raise Fail("UPSTASH_REDIS_REST_URL is wrong. Paste only the address, like https://name.upstash.io", 500)
+    if not re.fullmatch(r"[A-Za-z0-9_=+/.-]+", tok):
+        raise Fail("UPSTASH_REDIS_REST_TOKEN is wrong. Paste only the token, without quotes, spaces or its name.", 500)
     try:
         r = requests.post(url, json=list(cmd), headers={"Authorization": "Bearer " + tok}, timeout=10)
     except requests.RequestException:
