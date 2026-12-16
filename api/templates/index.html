@@ -1,1 +1,21 @@
-
+{% extends "base.html" %}{% block main %}
+<h1>BOT HOST</h1><p>Pick a bot, pay with M-Pesa, and it deploys. No account needed.</p>
+<section><h2>Deploy a bot</h2><input id="q" placeholder="Search bots">
+<select id="pick"></select><p id="desc"></p><input id="name" placeholder="Name your bot"><div id="keys"></div>
+<input id="phone" inputmode="tel" placeholder="M-Pesa number, e.g. 0712345678"><button id="buy">Pay and deploy</button></section>
+<section><h2>Your bot</h2><p>Save your order code. It is the only way back to your bot.</p><input id="code" placeholder="Order code">
+<button id="track">Check order</button><button data-a="info">Bot status</button><button data-a="logs">View logs</button><button data-a="restart">Restart</button><button data-a="stop">Stop</button><pre id="out"></pre></section>
+<script>
+let all=[],timer;
+const cur=()=>all.find(t=>t.id===$("pick").value);
+function show(){const t=cur();$("keys").replaceChildren();$("desc").textContent=t?t.description:"No bots available yet.";$("buy").textContent=t?`Pay KES ${t.price} and deploy`:"Pay and deploy";if(t)t.keys.forEach(k=>{const i=el("input","",$("keys"));i.placeholder=k;i.dataset.k=k})}
+function list(){const q=$("q").value.toLowerCase();$("pick").replaceChildren();all.filter(t=>t.name.toLowerCase().includes(q)).forEach(t=>el("option",`${t.name} (KES ${t.price})`,$("pick")).value=t.id);show()}
+const say=m=>$("out").textContent=m;
+async function track(){clearTimeout(timer);const c=$("code").value.trim();if(!c)return;try{const o=await api("/api/order/"+encodeURIComponent(c));say([`${o.bot}: ${o.status.replace("_"," ")}`,o.receipt&&"Receipt: "+o.receipt,o.progress!=null&&"Progress: "+o.progress+"%",o.message,o.error,o.status=="deploy_failed"&&"You paid. Send this code to the site owner for a retry."].filter(Boolean).join("\n"));if(o.status=="pending"||o.status=="starting"||(o.status=="deploying"&&o.progress!=null&&o.progress<100))timer=setTimeout(track,5000)}catch(e){say(e.message)}}
+$("buy").onclick=async()=>{const b=$("buy");b.disabled=true;say("Checking the bot, then sending the M-Pesa prompt…");try{const config={};$("keys").querySelectorAll("input").forEach(i=>config[i.dataset.k]=i.value);const r=await api("/api/pay",{template:$("pick").value,botName:$("name").value,phone:$("phone").value,config});$("code").value=r.code;try{localStorage.code=r.code}catch{}alert("Enter your M-Pesa PIN on your phone. Save your order code: "+r.code);track()}catch(e){say(e.message);alert(e.message)}b.disabled=false};
+$("track").onclick=track;
+document.querySelectorAll("[data-a]").forEach(b=>b.onclick=async()=>{clearTimeout(timer);try{say((await api(`/api/order/${encodeURIComponent($("code").value.trim())}/${b.dataset.a}`,{})).text)}catch(e){say(e.message)}});
+$("q").oninput=list;$("pick").onchange=show;
+try{$("code").value=localStorage.code||""}catch{}
+api("/api/templates").then(t=>{all=t;list()}).catch(e=>say(e.message));
+</script>{% endblock %}
