@@ -18,8 +18,14 @@ class Fail(Exception):
 @app.errorhandler(Fail)
 def on_fail(e): return jsonify(error=e.msg), e.code
 
+def why(e):
+    url = getattr(getattr(e, "request", None), "url", "") or ""
+    name = "Martian Host" if "cypherxbot" in url else "TechLand payments" if "techland" in url else "A service"
+    kind = "took too long to answer" if isinstance(e, requests.Timeout) else "could not be reached"
+    return f"{name} {kind} ({type(e).__name__})."
+
 @app.errorhandler(requests.RequestException)
-def on_net(e): return jsonify(error="A service did not respond. Try again shortly."), 502
+def on_net(e): return jsonify(error=why(e)), 502
 
 def clean(name): return (E(name) or "").strip().strip("\"'")
 
@@ -42,7 +48,7 @@ def load(key):
 def save(key, val): db("SET", key, json.dumps(val))
 
 def call(base, key, method, path, **kw):
-    r = requests.request(method, base + path, timeout=45,
+    r = requests.request(method, base + path, timeout=20,
                          headers={"Authorization": "Bearer " + E(key, ""), **kw.pop("headers", {})}, **kw)
     try: data = r.json()
     except ValueError: data = {"raw": r.text[:2000]}
@@ -84,7 +90,7 @@ def catalog():
             bid, name = str(find(b, "id", "_id")), find(b, "name", "botName")
             if name in sold: continue
             try: rows.append({"id": bid, "name": name, **bot_info(bid)})
-            except Fail:
+            except (Fail, requests.RequestException):
                 partial = True
                 rows.append({"id": bid, "name": name, "repo": "", "keys": [], "node": "24", "description": ""})
         db("SET", "catalog2", json.dumps(rows), "EX", 60 if partial else 600)
@@ -265,7 +271,7 @@ def admin(action):
         def attempt(fn, fallback):
             try: return fn()
             except (Fail, requests.RequestException) as e:
-                errors.append(getattr(e, "msg", "Martian Host did not respond."))
+                errors.append(e.msg if isinstance(e, Fail) else why(e))
                 return fallback
         account = attempt(lambda: martian("GET", "/account"), {})
         bots = attempt(lambda: [{"id": find(x, "id", "_id"), "name": find(x, "name", "botName"),
