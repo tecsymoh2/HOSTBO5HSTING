@@ -7,7 +7,7 @@ h1{font-size:2.4rem;letter-spacing:-.03em;margin:8px 0}section,.item{background:
 input,select,button,textarea{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px;width:100%;margin:5px 0}
 button{background:var(--go);border-color:var(--go);color:#fff;cursor:pointer}.item button{width:auto;margin-right:6px}
 pre{white-space:pre-wrap;word-break:break-word;max-height:320px;overflow:auto}
-</style></head><body>
+</style>{% block style %}{% endblock %}</head><body>
 <script>
 const $=id=>document.getElementById(id);
 async function api(url,data){const r=await fetch(url,data===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});const j=await r.json().catch(()=>({}));if(!r.ok)throw Error(j.error||"Request failed");return j}

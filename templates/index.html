@@ -1,21 +1,35 @@
-{% extends "base.html" %}{% block main %}
-<h1>BOT HOST</h1><p>Pick a bot, pay with M-Pesa, and it deploys. No account needed.</p>
-<section><h2>Deploy a bot</h2><input id="q" placeholder="Search bots">
-<select id="pick"></select><p id="desc"></p><input id="name" placeholder="Name your bot"><div id="keys"></div>
-<input id="phone" inputmode="tel" placeholder="M-Pesa number, e.g. 0712345678"><button id="buy">Pay and deploy</button></section>
-<section><h2>Your bot</h2><p>Save your order code. It is the only way back to your bot.</p><input id="code" placeholder="Order code">
-<button id="track">Check order</button><button data-a="info">Bot status</button><button data-a="logs">View logs</button><button data-a="restart">Restart</button><button data-a="stop">Stop</button><pre id="out"></pre></section>
+{% extends "base.html" %}
+{% block style %}<style>
+:root{--bg:#f4f1e6;--card:#fffdf6;--ink:#10271d;--line:#d5d0bb;--go:#0c6b41;--lime:#c9f26b}
+@media(prefers-color-scheme:dark){:root{--bg:#08140f;--card:#10221a;--ink:#eaf4e4;--line:#27453a;--go:#168a57}}
+body{max-width:920px}
+header{background:#10271d;color:#f4f1e6;border-radius:22px;padding:28px 22px}
+header h1{font-size:clamp(3rem,14vw,5.5rem);line-height:.92;margin:0 0 14px;text-transform:uppercase}
+header b{color:var(--lime)}
+#bots{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
+.bot{display:flex;flex-direction:column;background:var(--card);border:2px solid var(--line);border-radius:18px;padding:16px}
+.bot h3{margin:0}.bot p{flex:1;margin:6px 0}.bot strong{font-size:1.4rem}
+.bot.on{border-color:var(--go);box-shadow:5px 5px 0 var(--lime)}
+section{border-radius:18px;padding:18px}button{border-radius:999px;font-weight:700}input{border-radius:12px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:0 8px}
+</style>{% endblock %}
+{% block main %}
+<header><h1>Bot<br><b>Host</b></h1><p>Choose a bot. Pay with M-Pesa. It deploys for you, no account needed.</p></header>
+<h2>1. Choose your bot</h2><input id="q" placeholder="Search bots"><div id="bots">Loading bots…</div>
+<section id="checkout"><h2>2. Set it up and pay</h2><p id="chosen">Pick a bot first.</p><input id="name" placeholder="Name your bot"><div id="keys"></div>
+<input id="phone" inputmode="tel" placeholder="M-Pesa number, e.g. 0712345678"><button id="buy" disabled>Pay and deploy</button></section>
+<section><h2>3. Manage your bot</h2><p>Keep your order code. It is the only way back to your bot.</p><input id="code" placeholder="Order code">
+<button id="track">Check order</button><div class="two"><button data-a="info">Status</button><button data-a="logs">Logs</button><button data-a="restart">Restart</button><button data-a="stop">Stop</button></div><pre id="out"></pre></section>
 <script>
-let all=[],timer;
-const cur=()=>all.find(t=>t.id===$("pick").value);
-function show(){const t=cur();$("keys").replaceChildren();$("desc").textContent=t?t.description:"No bots available yet.";$("buy").textContent=t?`Pay KES ${t.price} and deploy`:"Pay and deploy";if(t)t.keys.forEach(k=>{const i=el("input","",$("keys"));i.placeholder=k;i.dataset.k=k})}
-function list(){const q=$("q").value.toLowerCase();$("pick").replaceChildren();all.filter(t=>t.name.toLowerCase().includes(q)).forEach(t=>el("option",`${t.name} (KES ${t.price})`,$("pick")).value=t.id);show()}
+let all=[],sel,timer;
 const say=m=>$("out").textContent=m;
+function choose(t){sel=t;$("chosen").textContent=`${t.name}, KES ${t.price}`;$("buy").disabled=false;$("buy").textContent=`Pay KES ${t.price} and deploy`;$("keys").replaceChildren();t.keys.forEach(k=>{const i=el("input","",$("keys"));i.placeholder=k;i.dataset.k=k});list();$("checkout").scrollIntoView({behavior:"smooth"})}
+function list(){const q=$("q").value.toLowerCase(),found=all.filter(t=>t.name.toLowerCase().includes(q));$("bots").replaceChildren();found.forEach(t=>{const c=el("div","",$("bots"));c.className="bot"+(sel&&sel.id===t.id?" on":"");el("h3",t.name,c);el("p",t.description||"Ready to deploy.",c);el("strong","KES "+t.price,c);el("button",sel&&sel.id===t.id?"Selected":"Choose",c).onclick=()=>choose(t)});if(!found.length)$("bots").textContent=all.length?"No bot matches your search.":"No bots available yet."}
 async function track(){clearTimeout(timer);const c=$("code").value.trim();if(!c)return;try{const o=await api("/api/order/"+encodeURIComponent(c));say([`${o.bot}: ${o.status.replace("_"," ")}`,o.receipt&&"Receipt: "+o.receipt,o.progress!=null&&"Progress: "+o.progress+"%",o.message,o.error,o.status=="deploy_failed"&&"You paid. Send this code to the site owner for a retry."].filter(Boolean).join("\n"));if(o.status=="pending"||o.status=="starting"||(o.status=="deploying"&&o.progress!=null&&o.progress<100))timer=setTimeout(track,5000)}catch(e){say(e.message)}}
-$("buy").onclick=async()=>{const b=$("buy");b.disabled=true;say("Checking the bot, then sending the M-Pesa prompt…");try{const config={};$("keys").querySelectorAll("input").forEach(i=>config[i.dataset.k]=i.value);const r=await api("/api/pay",{template:$("pick").value,botName:$("name").value,phone:$("phone").value,config});$("code").value=r.code;try{localStorage.code=r.code}catch{}alert("Enter your M-Pesa PIN on your phone. Save your order code: "+r.code);track()}catch(e){say(e.message);alert(e.message)}b.disabled=false};
+$("buy").onclick=async()=>{const b=$("buy");b.disabled=true;say("Checking the bot, then sending the M-Pesa prompt…");try{const config={};$("keys").querySelectorAll("input").forEach(i=>config[i.dataset.k]=i.value);const r=await api("/api/pay",{template:sel.id,botName:$("name").value,phone:$("phone").value,config});$("code").value=r.code;try{localStorage.code=r.code}catch{}alert("Enter your M-Pesa PIN on your phone. Save your order code: "+r.code);track()}catch(e){say(e.message);alert(e.message)}b.disabled=false};
 $("track").onclick=track;
 document.querySelectorAll("[data-a]").forEach(b=>b.onclick=async()=>{clearTimeout(timer);try{say((await api(`/api/order/${encodeURIComponent($("code").value.trim())}/${b.dataset.a}`,{})).text)}catch(e){say(e.message)}});
-$("q").oninput=list;$("pick").onchange=show;
+$("q").oninput=list;
 try{$("code").value=localStorage.code||""}catch{}
-api("/api/templates").then(t=>{all=t;list()}).catch(e=>say(e.message));
+api("/api/templates").then(t=>{all=t;list()}).catch(e=>$("bots").textContent=e.message);
 </script>{% endblock %}
