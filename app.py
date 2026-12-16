@@ -128,7 +128,8 @@ def catalog():
                 rows.append({"id": bid, "name": name, "repo": "", "keys": [], "node": "24", "description": ""})
         db("SET", "catalog2", json.dumps(rows), "EX", 60 if partial else 600)
     saved = load("settings") or {}
-    default = int(E("BOT_PRICE") or 100)
+    default = int(re.sub(r"\D", "", clean("BOT_PRICE").split(".")[0]) or 100)
+    if not 1 <= default <= 250000: default = 100
     return [{**r, "price": default, **saved.get(r["id"], {})} for r in rows]
 
 def templates():
