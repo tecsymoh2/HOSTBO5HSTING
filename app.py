@@ -173,7 +173,7 @@ def github_url(record):
 # ---------- deploy after payment ----------
 def deploy(order):
     res = martian("POST", "/deploy/github", json={
-        "repoUrl": order["repo"], "botName": order["bot"], "nodeVersion": order["node"],
+        "repoUrl": order["repo"], "botName": order["bot"], "nodeVersion": order["node"], **({"description": order["desc"]} if order.get("desc") else {}),
         "config": order["config"]})
     order.update(status="deploying", deployment=find(res, "deploymentId", "id"), config=[], error="")
 
@@ -208,7 +208,7 @@ def home(): return render_template("index.html")
 
 @app.get("/api/templates")
 def list_templates():
-    return jsonify([{k: t[k] for k in ("id", "name", "description", "price", "keys", "available")} for t in templates()])
+    return jsonify([{k: t.get(k) or ({} if k == "hints" else "") for k in ("id", "name", "description", "price", "keys", "available", "hints", "repo", "pair", "tutorial", "contact")} for t in templates()])
 
 @app.post("/api/pay")
 def pay():
@@ -219,6 +219,8 @@ def pay():
     phone = re.sub(r"[\s-]", "", str(d.get("phone", "")))
     if not t or len(name) < 3: raise Fail("Pick a bot and a name of at least 3 letters or numbers.")
     if not re.fullmatch(r"(\+?254|0)[17]\d{8}", phone): raise Fail("Enter a valid M-Pesa number.")
+    node = str(d.get("nodeVersion") or t["node"])
+    if node not in ("18", "20", "22", "24", "26"): node = t["node"]
     given = d.get("config") or {}
     missing = [k for k in t["keys"] if not str(given.get(k, "")).strip()]
     if missing: raise Fail("Fill in: " + ", ".join(missing))
@@ -228,7 +230,7 @@ def pay():
         raise Fail("This bot cannot be deployed right now. You were not charged.")
     oid = secrets.token_urlsafe(12)
     order = {"bot": f"{name}-{secrets.token_hex(2)}", "template": t["name"], "repo": t["repo"],
-             "node": t["node"], "price": t["price"], "status": "pending", "created": int(time.time()),
+             "node": node, "desc": str(d.get("description", ""))[:200], "price": t["price"], "status": "pending", "created": int(time.time()),
              "config": [{"key": k, "value": str(given[k])[:4000]} for k in t["keys"]]}
     res = call(TECHLAND, "TECHLAND_KEY", "POST", "/payments", headers={"Idempotency-Key": oid},
                json={"phone": phone, "amount": t["price"], "reference": "BOTHOST", "external_ref": oid})
@@ -328,9 +330,17 @@ def admin(action):
     elif action == "add":
         name, repo = str(d.get("name", "")).strip()[:60], str(d.get("repo", "")).strip()
         if not name or not repo.startswith("https://github.com/"): raise Fail("Enter a name and a GitHub URL.")
+        lines = [x.strip() for x in str(d.get("keys", "")).splitlines() if x.strip()]
+        if len(lines) == 1 and "|" not in lines[0]: lines = [x.strip() for x in lines[0].split(",") if x.strip()]
+        keys, hints = [], {}
+        for line in lines:
+            k, _, h = line.partition("|")
+            k = re.sub(r"[^A-Za-z0-9_]", "", k)[:60]
+            if k: keys.append(k); hints[k] = h.strip()[:200]
+        links = {n: str(d.get(n, "")).strip() for n in ("pair", "tutorial", "contact")}
         save("extra", (load("extra") or []) + [{"id": "x" + secrets.token_hex(4), "name": name, "repo": repo,
-             "node": "24", "description": str(d.get("description", ""))[:200], "extra": True,
-             "keys": [k.strip() for k in str(d.get("keys", "")).split(",") if k.strip()]}])
+             "node": "24", "description": str(d.get("description", ""))[:300], "extra": True, "keys": keys,
+             "hints": hints, **{k: v for k, v in links.items() if v.startswith("https://")}}])
     elif action == "remove": save("extra", [x for x in load("extra") or [] if x["id"] != d.get("id")])
     elif action == "fields":
         def shape(x):
