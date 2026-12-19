@@ -9,7 +9,7 @@ app.secret_key = E("SECRET_KEY") or secrets.token_hex(32)
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SECURE=True,
                   SESSION_COOKIE_SAMESITE="Strict", PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
                   MAX_CONTENT_LENGTH=64 * 1024)
-MARTIAN = (E("MARTIAN_BASE_URL") or "https://platform.cypherx.store").strip().strip("\"'").rstrip("/")
+MARTIAN = (E("MARTIAN_BASE_URL") or "https://martianhosting.net").strip().strip("\"'").rstrip("/")
 if not MARTIAN.endswith("/api/v1"): MARTIAN += "/api/v1"
 TECHLAND = "https://techland-stk.vercel.app/api/v1"
 
@@ -130,13 +130,13 @@ def catalog():
     saved = load("settings") or {}
     default = int(re.sub(r"\D", "", clean("BOT_PRICE").split(".")[0]) or 100)
     if not 1 <= default <= 250000: default = 100
-    return [{**r, "price": default, **saved.get(r["id"], {})} for r in rows]
+    return [{**r, "price": default, **saved.get(r["id"], {})} for r in rows + (load("extra") or [])]
 
 def templates():
-    seen, out = set(), []
+    out = []
     for t in catalog():
-        if not t.get("hidden") and (not t["repo"] or t["repo"] not in seen):
-            seen.add(t["repo"]); out.append({**t, "available": bool(t["repo"])})
+        if not t.get("hidden"):
+            out.append({**t, "available": bool(t["repo"])})
     return out
 
 def find(obj, *names):
@@ -325,6 +325,13 @@ def admin(action):
             item["repo"] = value
         else: item["hidden"] = action == "hide"
         save("settings", saved)
+    elif action == "add":
+        name, repo = str(d.get("name", "")).strip()[:60], str(d.get("repo", "")).strip()
+        if not name or not repo.startswith("https://github.com/"): raise Fail("Enter a name and a GitHub URL.")
+        save("extra", (load("extra") or []) + [{"id": "x" + secrets.token_hex(4), "name": name, "repo": repo,
+             "node": "24", "description": str(d.get("description", ""))[:200], "extra": True,
+             "keys": [k.strip() for k in str(d.get("keys", "")).split(",") if k.strip()]}])
+    elif action == "remove": save("extra", [x for x in load("extra") or [] if x["id"] != d.get("id")])
     elif action == "fields":
         def shape(x):
             if isinstance(x, dict): return {k: shape(v) for k, v in x.items() if k not in ("config", "envVars", "env")}
