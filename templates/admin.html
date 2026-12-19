@@ -2,16 +2,18 @@
 <h1>BOT HOST admin</h1>
 <section id="login"><input id="u" placeholder="Username"><input id="p" type="password" placeholder="Password"><button id="in">Sign in</button></section>
 <div id="panel" hidden><p id="credits"></p><p id="errors" role="alert"></p>
-<h2>Your Martian Host bots</h2><button id="reload">Reload from Martian Host</button><div id="catalog"></div><button id="fields">Show API fields</button><pre id="shape"></pre><h2>Recent orders</h2><div id="orders"></div><h2>Deployed bots</h2><div id="bots"></div><button id="out">Sign out</button></div>
+<section><h2>Add a bot by GitHub link</h2><input id="name" placeholder="Bot name"><input id="repo" placeholder="https://github.com/owner/repo"><input id="description" placeholder="Short description"><input id="keys" placeholder="Settings buyers fill in, e.g. SESSION_ID, OWNER_NUMBER"><button id="add">Add bot</button></section>
+<h2>Bots on sale</h2><button id="reload">Reload from Martian Host</button><div id="catalog"></div><button id="fields">Show API fields</button><pre id="shape"></pre><h2>Recent orders</h2><div id="orders"></div><h2>Deployed bots</h2><div id="bots"></div><button id="out">Sign out</button></div>
 <script>
 async function act(a,d){try{await api("/api/admin/"+a,d||{});await refresh()}catch(e){alert(e.message)}}
 function rows(id,items,label,actions){$(id).replaceChildren();items.forEach(x=>{const d=el("div","",$(id));d.className="item";el("p",label(x),d);actions(x).forEach(a=>el("button",a,d).onclick=()=>{if(a=="price"||a=="repo"){const value=prompt(a=="price"?"New price in KES":"GitHub repository URL");if(value)act(a,{id:x.id,value})}else if(a!="delete"||confirm("Delete this bot?"))act(a,{id:x.id})})});if(!items.length)el("p","Nothing here yet.",$(id))}
 async function refresh(){const d=await api("/api/admin/data",{});$("login").hidden=true;$("panel").hidden=false;$("errors").textContent=d.errors.join(" ");$("credits").textContent="Martian Host credits: "+(d.credits??"unknown");
-rows("catalog",d.catalog,t=>`${t.name}, KES ${t.price}${t.hidden?" (hidden)":""}${t.repo?"":" (needs a GitHub URL to be sold)"}`,t=>[t.hidden?"show":"hide","price","repo"]);
+rows("catalog",d.catalog,t=>`${t.name}, KES ${t.price}${t.hidden?" (hidden)":""}${t.repo?"":" (needs a GitHub URL to be sold)"}`,t=>[t.hidden?"show":"hide","price","repo",...(t.extra?["remove"]:[])]);
 rows("orders",d.orders,o=>`${o.bot}: ${o.status}, KES ${o.price} ${o.receipt||""} ${o.error||""}`,o=>o.status=="deploy_failed"?["retry"]:[]);
 rows("bots",d.bots,b=>`${b.name}: ${b.status||"unknown"}`,()=>["restart","stop","delete"])}
 $("in").onclick=async()=>{try{await api("/api/admin/login",{username:$("u").value,password:$("p").value});await refresh()}catch(e){alert(e.message)}};
 $("fields").onclick=async()=>{try{$("shape").textContent=(await api("/api/admin/fields",{})).text}catch(e){alert(e.message)}};
+$("add").onclick=()=>act("add",Object.fromEntries(["name","repo","description","keys"].map(i=>[i,$(i).value])));
 $("reload").onclick=()=>act("refresh");
 $("out").onclick=async()=>{await api("/api/admin/logout",{});location.reload()};
 refresh().catch(()=>{});

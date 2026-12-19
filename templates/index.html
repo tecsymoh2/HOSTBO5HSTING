@@ -8,7 +8,7 @@ header h1{font-size:clamp(3rem,14vw,5.5rem);line-height:.92;margin:0 0 14px;text
 header b{color:var(--lime)}
 #bots{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
 .bot{display:flex;flex-direction:column;background:var(--card);border:2px solid var(--line);border-radius:18px;padding:16px}
-.bot h3{margin:0}.bot p{flex:1;margin:6px 0}.bot strong{font-size:1.4rem}
+.bot h3{margin:0}.bot p{flex:1;margin:6px 0;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.bot strong{font-size:1.4rem}
 .bot.on{border-color:var(--go);box-shadow:5px 5px 0 var(--lime)}
 section{border-radius:18px;padding:18px}button{border-radius:999px;font-weight:700}button:disabled{opacity:.5}input{border-radius:12px}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:0 8px}
