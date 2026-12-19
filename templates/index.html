@@ -3,33 +3,52 @@
 :root{--bg:#f4f1e6;--card:#fffdf6;--ink:#10271d;--line:#d5d0bb;--go:#0c6b41;--lime:#c9f26b}
 @media(prefers-color-scheme:dark){:root{--bg:#08140f;--card:#10221a;--ink:#eaf4e4;--line:#27453a;--go:#168a57}}
 body{max-width:920px}
-header{background:#10271d;color:#f4f1e6;border-radius:22px;padding:28px 22px}
-header h1{font-size:clamp(3rem,14vw,5.5rem);line-height:.92;margin:0 0 14px;text-transform:uppercase}
-header b{color:var(--lime)}
-#bots{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
+header{background:#10271d;color:#f4f1e6;border-radius:22px;padding:24px 20px}
+header h1{font-size:clamp(2.6rem,12vw,4.5rem);line-height:.92;margin:0 0 10px;text-transform:uppercase}header b{color:var(--lime)}
+header button{width:auto;background:var(--lime);border-color:var(--lime);color:#10271d}
+.steps{display:flex;gap:8px;margin:14px 0}.steps span{flex:1;padding:8px;text-align:center;border-radius:999px;border:2px solid var(--line);font-weight:700;font-size:.85rem}
+.steps .on{background:var(--lime);border-color:var(--lime);color:#10271d}
+#bots{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
 .bot{display:flex;flex-direction:column;background:var(--card);border:2px solid var(--line);border-radius:18px;padding:16px}
-.bot h3{margin:0}.bot p{flex:1;margin:6px 0;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}.bot strong{font-size:1.4rem}
-.bot.on{border-color:var(--go);box-shadow:5px 5px 0 var(--lime)}
-section{border-radius:18px;padding:18px}button{border-radius:999px;font-weight:700}button:disabled{opacity:.5}input{border-radius:12px}
-.two{display:grid;grid-template-columns:1fr 1fr;gap:0 8px}
+.bot h3{margin:6px 0}.bot p{flex:1;margin:6px 0;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+.av{width:42px;height:42px;border-radius:50%;background:var(--go);color:#fff;display:grid;place-items:center;font-weight:800}
+.badge{display:inline-block;font-size:.75rem;border:1px solid var(--line);border-radius:999px;padding:1px 8px;margin-right:4px}
+.links a{font-size:.85rem;margin-right:10px;color:var(--go)}
+section{border-radius:18px;padding:18px}button{border-radius:999px;font-weight:700}input,select,textarea{border-radius:12px}
+button:disabled{opacity:.5}.hint{font-size:.85rem;opacity:.75;margin:0 0 8px}.row{display:flex;gap:8px;align-items:center;justify-content:space-between}
+.row button{width:auto}.two{display:grid;grid-template-columns:1fr 1fr;gap:0 8px}
 </style>{% endblock %}
 {% block main %}
-<header><h1>Bot<br><b>Host</b></h1><p>Choose a bot. Pay with M-Pesa. It deploys for you, no account needed.</p></header>
-<h2>1. Choose your bot</h2><input id="q" placeholder="Search bots"><div id="bots">Loading bots…</div>
-<section id="checkout"><h2>2. Set it up and pay</h2><p id="chosen">Pick a bot first.</p><input id="name" placeholder="Name your bot"><div id="keys"></div>
-<input id="phone" inputmode="tel" placeholder="M-Pesa number, e.g. 0712345678"><button id="buy" disabled>Pay and deploy</button></section>
-<section><h2>3. Manage your bot</h2><p>Keep your order code. It is the only way back to your bot.</p><input id="code" placeholder="Order code">
-<button id="track">Check order</button><div class="two"><button data-a="info">Status</button><button data-a="logs">Logs</button><button data-a="restart">Restart</button><button data-a="stop">Stop</button></div><pre id="out"></pre></section>
+<header><h1>Bot<br><b>Host</b></h1><p>Deploy an approved app: choose it, set it up, pay with M-Pesa. No account needed.</p><button id="mine">Manage my bot</button></header>
+<div class="steps"><span id="t1" class="on">1 Choose an app</span><span id="t2">2 Set it up</span><span id="t3">3 Deploy</span></div>
+<div id="s1"><input id="q" placeholder="Search approved apps"><div id="bots">Loading apps…</div><div class="row"><button id="prev">Previous</button><span id="pg"></span><button id="next">Next</button></div></div>
+<section id="s2" hidden><h2 id="picked"></h2><p class="hint" id="cost"></p>
+<label>App name<input id="name" placeholder="Shown in your workspace"></label>
+<label>Node.js version<select id="node"><option>24</option><option>26</option><option>22</option><option>20</option><option>18</option></select></label>
+<label>Description (optional)<textarea id="desc" rows="2"></textarea></label>
+<p class="hint">This app needs the following settings. Enter the values supplied by the app developer.</p><div id="keys"></div>
+<label>M-Pesa number<input id="phone" inputmode="tel" placeholder="0712345678"></label>
+<div class="row"><button id="back">Back</button><button id="buy">Pay and deploy</button></div></section>
+<section id="s3" hidden><h2>Deploy and manage</h2><p>Keep your order code. It is the only way back to your bot.</p><input id="code" placeholder="Order code">
+<button id="track">Check order</button><div class="two"><button data-a="info">Status</button><button data-a="logs">Logs</button><button data-a="restart">Restart</button><button data-a="stop">Stop</button></div><pre id="out"></pre><button id="more">Deploy another app</button></section>
 <script>
-let all=[],sel,timer;
+let all=[],sel,page=0,timer;const PER=6;
 const say=m=>$("out").textContent=m;
-function choose(t){sel=t;$("chosen").textContent=`${t.name}, KES ${t.price}`;$("buy").disabled=false;$("buy").textContent=`Pay KES ${t.price} and deploy`;$("keys").replaceChildren();t.keys.forEach(k=>{const i=el("input","",$("keys"));i.placeholder=k;i.dataset.k=k});list();$("checkout").scrollIntoView({behavior:"smooth"})}
-function list(){const q=$("q").value.toLowerCase(),found=all.filter(t=>t.name.toLowerCase().includes(q));$("bots").replaceChildren();found.forEach(t=>{const c=el("div","",$("bots"));c.className="bot"+(sel&&sel.id===t.id?" on":"");el("h3",t.name,c);el("p",t.description||"Ready to deploy.",c);el("strong","KES "+t.price,c);const b=el("button",!t.available?"Not available yet":sel&&sel.id===t.id?"Selected":"Choose",c);b.disabled=!t.available;b.onclick=()=>choose(t)});if(!found.length)$("bots").textContent=all.length?"No bot matches your search.":"No bots available yet."}
+function step(n){[1,2,3].forEach(i=>{$("s"+i).hidden=i!==n;$("t"+i).className=i<=n?"on":""});scrollTo({top:0,behavior:"smooth"})}
+function link(p,label,u){if(typeof u==="string"&&u.startsWith("https://")){const a=el("a",label,p);a.href=u;a.target="_blank";a.rel="noopener"}}
+function list(){const q=$("q").value.toLowerCase(),f=all.filter(t=>t.name.toLowerCase().includes(q)),pages=Math.max(1,Math.ceil(f.length/PER));page=Math.min(page,pages-1);$("bots").replaceChildren();
+f.slice(page*PER,page*PER+PER).forEach(t=>{const c=el("div","",$("bots"));c.className="bot";el("div",t.name.slice(0,2).toUpperCase(),c).className="av";el("h3",t.name,c);const b=el("div","",c);["GitHub","Web app"].forEach(x=>el("span",x,b).className="badge");
+el("p",t.description||"No description provided.",c);const l=el("div","",c);l.className="links";link(l,"Pair Code",t.pair);link(l,"Tutorial",t.tutorial);link(l,"Repository",t.repo);link(l,"Contact developer",t.contact);
+el("strong","KES "+t.price,c);const g=el("button",t.available?"Choose this app":"Not available yet",c);g.disabled=!t.available;g.onclick=()=>choose(t)});
+if(!f.length)$("bots").textContent=all.length?"No app matches your search.":"No apps available yet.";
+$("pg").textContent=`${f.length} apps · Page ${page+1} of ${pages}`;$("prev").disabled=page==0;$("next").disabled=page>=pages-1}
+function choose(t){sel=t;$("picked").textContent=t.name;$("cost").textContent=`KES ${t.price}, paid by M-Pesa before deployment starts.`;$("buy").textContent=`Pay KES ${t.price} and deploy`;$("keys").replaceChildren();
+t.keys.forEach(k=>{const w=el("label","",$("keys"));el("strong",k+" (required)",w);const i=el("input","",w);i.dataset.k=k;if(t.hints&&t.hints[k])el("div",t.hints[k],w).className="hint"});step(2)}
 async function track(){clearTimeout(timer);const c=$("code").value.trim();if(!c)return;try{const o=await api("/api/order/"+encodeURIComponent(c));say([`${o.bot}: ${o.status.replace("_"," ")}`,o.receipt&&"Receipt: "+o.receipt,o.progress!=null&&"Progress: "+o.progress+"%",o.message,o.error,o.status=="deploy_failed"&&"You paid. Send this code to the site owner for a retry."].filter(Boolean).join("\n"));if(o.status=="pending"||o.status=="starting"||(o.status=="deploying"&&o.progress!=null&&o.progress<100))timer=setTimeout(track,5000)}catch(e){say(e.message)}}
-$("buy").onclick=async()=>{const b=$("buy");b.disabled=true;say("Checking the bot, then sending the M-Pesa prompt…");try{const config={};$("keys").querySelectorAll("input").forEach(i=>config[i.dataset.k]=i.value);const r=await api("/api/pay",{template:sel.id,botName:$("name").value,phone:$("phone").value,config});$("code").value=r.code;try{localStorage.code=r.code}catch{}alert("Enter your M-Pesa PIN on your phone. Save your order code: "+r.code);track()}catch(e){say(e.message);alert(e.message)}b.disabled=false};
-$("track").onclick=track;
+$("buy").onclick=async()=>{const b=$("buy");b.disabled=true;try{const config={};$("keys").querySelectorAll("input").forEach(i=>config[i.dataset.k]=i.value);step(3);say("Checking the app, then sending the M-Pesa prompt…");const r=await api("/api/pay",{template:sel.id,botName:$("name").value,phone:$("phone").value,nodeVersion:$("node").value,description:$("desc").value,config});$("code").value=r.code;try{localStorage.code=r.code}catch{}alert("Enter your M-Pesa PIN on your phone. Save your order code: "+r.code);track()}catch(e){say(e.message);step(2);alert(e.message)}b.disabled=false};
+$("track").onclick=track;$("back").onclick=()=>step(1);$("more").onclick=()=>step(1);$("mine").onclick=()=>step(3);
+$("prev").onclick=()=>{page--;list()};$("next").onclick=()=>{page++;list()};$("q").oninput=()=>{page=0;list()};
 document.querySelectorAll("[data-a]").forEach(b=>b.onclick=async()=>{clearTimeout(timer);try{say((await api(`/api/order/${encodeURIComponent($("code").value.trim())}/${b.dataset.a}`,{})).text)}catch(e){say(e.message)}});
-$("q").oninput=list;
 try{$("code").value=localStorage.code||""}catch{}
 api("/api/templates").then(t=>{all=t;list()}).catch(e=>$("bots").textContent=e.message);
 </script>{% endblock %}
