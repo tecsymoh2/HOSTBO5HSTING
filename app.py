@@ -192,6 +192,8 @@ def advance(oid):
             order["receipt"] = pay.get("receipt")
             order["status"] = "starting"
             save("order:" + oid, order)
+            try: db("HINCRBY", "sales", order.get("tid", "x"), 1)
+            except Fail: pass
             try: deploy(order)
             except (Fail, requests.RequestException) as e:
                 order.update(status="deploy_failed", error=getattr(e, "msg", "Deploy timed out"))
@@ -208,7 +210,15 @@ def home(): return render_template("index.html")
 
 @app.get("/api/templates")
 def list_templates():
-    return jsonify([{k: t.get(k) or ({} if k == "hints" else "") for k in ("id", "name", "description", "price", "keys", "available", "hints", "repo", "pair", "tutorial", "contact")} for t in templates()])
+    raw = db("HGETALL", "sales") or []
+    sold = {raw[i]: int(raw[i + 1]) for i in range(0, len(raw) - 1, 2)}
+    public_keys = ("id", "name", "description", "price", "keys", "available", "hints", "prefixes", "repo", "pair", "tutorial", "contact")
+    out = [{**{k: t.get(k) or ({} if k in ("hints", "prefixes") else "") for k in public_keys},
+            "versions": [v["label"] for v in t.get("versions") or []], "sold": sold.get(t["id"], 0)} for t in templates()]
+    return jsonify(sorted(out, key=lambda t: -t["sold"]))
+
+@app.get("/api/notice")
+def notice(): return jsonify(text=db("GET", "notice") or "")
 
 @app.post("/api/pay")
 def pay():
@@ -224,12 +234,18 @@ def pay():
     given = d.get("config") or {}
     missing = [k for k in t["keys"] if not str(given.get(k, "")).strip()]
     if missing: raise Fail("Fill in: " + ", ".join(missing))
+    for k, starts in (t.get("prefixes") or {}).items():
+        if starts and not any(str(given[k]).strip().startswith(x) for x in starts):
+            raise Fail(f"{k} must begin with " + " or ".join(starts))
+    repo, versions = t["repo"], t.get("versions") or []
+    try: repo = versions[int(d.get("version"))]["repo"]
+    except (TypeError, ValueError, IndexError): pass
     # check the repo deploys before taking money
-    check = martian("POST", "/deploy/preflight/github", json={"repoUrl": t["repo"], "botName": name})
+    check = martian("POST", "/deploy/preflight/github", json={"repoUrl": repo, "botName": name})
     if isinstance(check, dict) and False in (check.get("ok"), check.get("success"), check.get("passed")):
         raise Fail("This bot cannot be deployed right now. You were not charged.")
     oid = secrets.token_urlsafe(12)
-    order = {"bot": f"{name}-{secrets.token_hex(2)}", "template": t["name"], "repo": t["repo"],
+    order = {"bot": f"{name}-{secrets.token_hex(2)}", "template": t["name"], "repo": repo, "tid": t["id"],
              "node": node, "desc": str(d.get("description", ""))[:200], "price": t["price"], "status": "pending", "created": int(time.time()),
              "config": [{"key": k, "value": str(given[k])[:4000]} for k in t["keys"]]}
     res = call(TECHLAND, "TECHLAND_KEY", "POST", "/payments", headers={"Idempotency-Key": oid},
@@ -281,6 +297,31 @@ def webhook():
     return jsonify(ok=True)
 
 # ---------- admin ----------
+def parse_fields(d):
+    lines = [x.strip() for x in str(d.get("keys", "")).splitlines() if x.strip()]
+    if len(lines) == 1 and "|" not in lines[0]: lines = [x.strip() for x in lines[0].split(",") if x.strip()]
+    keys, hints, prefixes, versions = [], {}, {}, []
+    for line in lines:
+        k, _, rest = line.partition("|")
+        h, _, pre = rest.partition("|")
+        k = re.sub(r"[^A-Za-z0-9_]", "", k)[:60]
+        if k:
+            keys.append(k); hints[k] = h.strip()[:200]
+            prefixes[k] = [x.strip()[:40] for x in pre.split(",") if x.strip()]
+    for line in str(d.get("versions", "")).splitlines():
+        label, _, url = line.partition("|")
+        if label.strip() and url.strip().startswith("https://github.com/"):
+            versions.append({"label": label.strip()[:40], "repo": url.strip()})
+    links = {n: str(d.get(n, "")).strip() for n in ("pair", "tutorial", "contact")}
+    return {"description": str(d.get("description", ""))[:300], "keys": keys, "hints": hints,
+            "prefixes": prefixes, "versions": versions,
+            **{k: (v if v.startswith("https://") else "") for k, v in links.items()}}
+
+def make_app(d):
+    name, repo = str(d.get("name", "")).strip()[:60], str(d.get("repo", "")).strip()
+    if not name or not repo.startswith("https://github.com/"): raise Fail("Enter a name and a GitHub URL.")
+    return {"id": "x" + secrets.token_hex(4), "name": name, "repo": repo, "node": "24", "extra": True, **parse_fields(d)}
+
 @app.get("/admin")
 def admin_page(): return render_template("admin.html")
 
@@ -314,7 +355,8 @@ def admin(action):
                                  "status": find(x, "status")} for x in bot_list()], [])
         items = attempt(catalog, [])
         return jsonify(catalog=items, orders=orders, bots=bots, errors=sorted(set(errors)),
-                       credits=find(account, "credits", "spendableCredits"))
+                       credits=find(account, "credits", "spendableCredits"), notice=db("GET", "notice") or "",
+                       earned=sum(o["price"] for o in orders if o["status"] in ("starting", "deploying")))
     if action in ("price", "repo", "hide", "show"):
         saved = load("settings") or {}
         item = saved.setdefault(str(d.get("id")), {})
@@ -327,20 +369,32 @@ def admin(action):
             item["repo"] = value
         else: item["hidden"] = action == "hide"
         save("settings", saved)
-    elif action == "add":
+    elif action == "add": save("extra", (load("extra") or []) + [make_app(d)])
+    elif action == "edit":
+        fields = parse_fields(d)
         name, repo = str(d.get("name", "")).strip()[:60], str(d.get("repo", "")).strip()
-        if not name or not repo.startswith("https://github.com/"): raise Fail("Enter a name and a GitHub URL.")
-        lines = [x.strip() for x in str(d.get("keys", "")).splitlines() if x.strip()]
-        if len(lines) == 1 and "|" not in lines[0]: lines = [x.strip() for x in lines[0].split(",") if x.strip()]
-        keys, hints = [], {}
-        for line in lines:
-            k, _, h = line.partition("|")
-            k = re.sub(r"[^A-Za-z0-9_]", "", k)[:60]
-            if k: keys.append(k); hints[k] = h.strip()[:200]
-        links = {n: str(d.get(n, "")).strip() for n in ("pair", "tutorial", "contact")}
-        save("extra", (load("extra") or []) + [{"id": "x" + secrets.token_hex(4), "name": name, "repo": repo,
-             "node": "24", "description": str(d.get("description", ""))[:300], "extra": True, "keys": keys,
-             "hints": hints, **{k: v for k, v in links.items() if v.startswith("https://")}}])
+        if repo and not repo.startswith("https://github.com/"): raise Fail("Enter a GitHub URL.")
+        if name: fields["name"] = name
+        if repo: fields["repo"] = repo
+        bid, extra = str(d.get("id", "")), load("extra") or []
+        if any(x["id"] == bid for x in extra):
+            save("extra", [{**x, **fields} if x["id"] == bid else x for x in extra])
+        else:
+            saved = load("settings") or {}
+            saved.setdefault(bid, {}).update(fields)
+            save("settings", saved)
+    elif action == "bulk":
+        added = []
+        for line in str(d.get("text", "")).splitlines()[:50]:
+            name, _, rest = line.partition("|")
+            repo, _, desc = rest.partition("|")
+            try: added.append(make_app({"name": name, "repo": repo, "description": desc}))
+            except Fail: pass
+        if not added: raise Fail("No valid lines. Use: Name | https://github.com/owner/repo | description")
+        save("extra", (load("extra") or []) + added)
+    elif action == "notice":
+        text = str(d.get("text", "")).strip()[:300]
+        db("SET", "notice", text) if text else db("DEL", "notice")
     elif action == "remove": save("extra", [x for x in load("extra") or [] if x["id"] != d.get("id")])
     elif action == "fields":
         def shape(x):
