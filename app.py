@@ -1,6 +1,7 @@
 import os, json, time, hmac, hashlib, secrets, re, base64
 from datetime import timedelta
 import requests
+from catalog_seed import APPS
 from flask import Flask, request, jsonify, render_template, session, Response
 
 E = os.environ.get
@@ -329,7 +330,7 @@ def pay():
     oid = secrets.token_urlsafe(12)
     order = {"bot": f"{name}-{secrets.token_hex(2)}", "template": t["name"], "repo": repo, "tid": t["id"], "coupon": code, "months": months, "list": t["price"], "phone_h": phone_hash(phone),
              "node": node, "desc": str(d.get("description", ""))[:200], "price": price, "status": "pending", "created": int(time.time()),
-             "config": [{"key": k, "value": str(given[k])[:4000]} for k in t["keys"]]}
+             "config": [{"key": k, "value": v} for k, v in (t.get("fixed") or {}).items() if k not in t["keys"]] + [{"key": k, "value": str(given[k])[:4000]} for k in t["keys"]]}
     if code:
         if db("DECR", "couponleft:" + code) < 0:
             db("INCR", "couponleft:" + code); raise Fail("This coupon has been used up.")
@@ -360,6 +361,10 @@ def order_status(oid):
         except Fail: pass
     return jsonify(out)
 
+def start_bot(bid):
+    try: martian("POST", f"/bots/{bid}/start")
+    except Fail: pass  # 409 means it is already running
+
 def bot_of(order):
     bot = next((b for b in bot_list() if find(b, "name", "botName") == order["bot"]), None)
     return find(bot, "id", "_id") if bot else None
@@ -377,7 +382,7 @@ def advance_renewal(rid):
             o["expires"] = max(int(time.time()), o.get("expires", 0)) + 30 * 86400 * r["months"]
             if o["status"] == "expired":
                 bid = bot_of(o)
-                if bid: martian("POST", f"/bots/{bid}/restart")
+                if bid: start_bot(bid)
                 o["status"] = "deploying"
             r["status"] = "done"
             alert(f"Renewal: {o['bot']} +{30 * r['months']} days, KES {r['price']}")
@@ -467,7 +472,7 @@ def cron():
 def order_action(oid, action):
     order = load("order:" + oid)
     if not order or order["status"] != "deploying": raise Fail("No deployed bot for this code.", 404)
-    if action not in ("restart", "stop", "logs", "info"): raise Fail("Unknown action.", 404)
+    if action not in ("start", "restart", "stop", "logs", "info"): raise Fail("Unknown action.", 404)
     limit(action, 20 if action in ("logs", "info") else 4, 3600)
     bot = next((b for b in bot_list() if find(b, "name", "botName") == order["bot"]), None)
     if not bot: raise Fail("Your bot is not listed yet. Try again in a minute.", 404)
@@ -509,8 +514,13 @@ def parse_fields(d):
         label, _, url = line.partition("|")
         if label.strip() and url.strip().startswith("https://github.com/"):
             versions.append({"label": label.strip()[:40], "repo": url.strip()})
+    fixed = {}
+    for line in str(d.get("fixed", "")).splitlines():
+        k, _, v = line.partition("=")
+        k = re.sub(r"[^A-Za-z0-9_]", "", k)[:60]
+        if k and v.strip(): fixed[k] = v.strip()[:500]
     links = {n: str(d.get(n, "")).strip() for n in ("pair", "tutorial", "contact")}
-    return {"category": str(d.get("category", "")).strip()[:30], "description": str(d.get("description", ""))[:300], "keys": keys, "hints": hints,
+    return {"fixed": fixed, "category": str(d.get("category", "")).strip()[:30], "description": str(d.get("description", ""))[:300], "keys": keys, "hints": hints,
             "prefixes": prefixes, "versions": versions,
             **{k: (v if v.startswith("https://") else "") for k, v in links.items()}}
 
@@ -586,7 +596,7 @@ def admin(action):
         icons = icon_map()
         items = [{**i, "icon": i["id"] in icons} for i in attempt(catalog, [])]
         return jsonify(catalog=items, orders=orders, bots=bots, errors=sorted(set(errors)),
-                       credits=find(account, "credits", "spendableCredits"), notice=db("GET", "notice") or "",
+                       credits=find(account, "credits", "spendableCredits", "spendableCoins", "coins"), notice=db("GET", "notice") or "",
                        earned=sum(daily.values()), stats=stats, paused=bool(db("GET", "paused")),
                        attention=sum(1 for _, o in full if o["status"] == "deploy_failed"),
                        reviews=[json.loads(x) for x in db("LRANGE", "allreviews", 0, 29) or []], support=db("GET", "support") or "")
@@ -644,7 +654,7 @@ def admin(action):
         o["expires"] = max(int(time.time()), o.get("expires", 0)) + days * 86400
         if o["status"] == "expired":
             bid = bot_of(o)
-            if bid: martian("POST", f"/bots/{bid}/restart")
+            if bid: start_bot(bid)
             o["status"] = "deploying"
         save("order:" + d["id"], o)
     elif action == "support":
@@ -657,6 +667,10 @@ def admin(action):
         e = json.loads(raw)
         db("LREM", "allreviews", 0, raw); db("LREM", "reviews:" + e["tid"], 0, raw)
         db("HINCRBY", "ratings", e["tid"] + ":sum", -e["stars"]); db("HINCRBY", "ratings", e["tid"] + ":n", -1)
+    elif action == "seed":
+        have = {x["repo"] for x in load("extra") or []}
+        new = [{"id": "x" + secrets.token_hex(4), "extra": True, "node": "24", **a} for a in APPS if a["repo"] not in have]
+        save("extra", (load("extra") or []) + new)
     elif action == "bulk":
         added = []
         for line in str(d.get("text", "")).splitlines()[:50]:
@@ -686,7 +700,7 @@ def admin(action):
         if not order or order["status"] != "deploy_failed": raise Fail("Only failed deploys can be retried.")
         if not db("SET", "lock:" + d["id"], 1, "NX", "EX", 120): raise Fail("Already retrying.")
         deploy(order); save("order:" + d["id"], order); db("DEL", "lock:" + d["id"])
-    elif action in ("restart", "stop", "delete"):
+    elif action in ("start", "restart", "stop", "delete"):
         bid = str(d.get("id", ""))
         if not re.fullmatch(r"[\w-]+", bid): raise Fail("Bad bot ID.")
         martian("DELETE", f"/bots/{bid}") if action == "delete" else martian("POST", f"/bots/{bid}/{action}")
