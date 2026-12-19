@@ -6,7 +6,11 @@ body{max-width:920px}
 header{background:#10271d;color:#f4f1e6;border-radius:22px;padding:24px 20px}
 header h1{font-size:clamp(2.6rem,12vw,4.5rem);line-height:.92;margin:0 0 10px;text-transform:uppercase}header b{color:var(--lime)}
 header button{width:auto;background:var(--lime);border-color:var(--lime);color:#10271d}
-.steps{display:flex;gap:8px;margin:14px 0}.steps span{flex:1;padding:8px;text-align:center;border-radius:999px;border:2px solid var(--line);font-weight:700;font-size:.85rem}
+.steps{display:flex;gap:8px;margin:0;padding:12px 0;position:sticky;top:0;background:var(--bg);z-index:5}
+.notice{background:var(--lime);color:#10271d;border-radius:12px;padding:10px 14px;font-weight:600}
+.bot{transition:transform .15s}.bot:hover{transform:translateY(-3px)}
+:root[data-theme=light]{color-scheme:light;--bg:#f4f1e6;--card:#fffdf6;--ink:#10271d;--line:#d5d0bb;--go:#0c6b41}
+:root[data-theme=dark]{color-scheme:dark;--bg:#08140f;--card:#10221a;--ink:#eaf4e4;--line:#27453a;--go:#168a57}.steps span{flex:1;padding:8px;text-align:center;border-radius:999px;border:2px solid var(--line);font-weight:700;font-size:.85rem}
 .steps .on{background:var(--lime);border-color:var(--lime);color:#10271d}
 #bots{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
 .bot{display:flex;flex-direction:column;background:var(--card);border:2px solid var(--line);border-radius:18px;padding:16px}
@@ -19,10 +23,12 @@ button:disabled{opacity:.5}.hint{font-size:.85rem;opacity:.75;margin:0 0 8px}.ro
 .row button{width:auto}.two{display:grid;grid-template-columns:1fr 1fr;gap:0 8px}
 </style>{% endblock %}
 {% block main %}
-<header><h1>Bot<br><b>Host</b></h1><p>Deploy an approved app: choose it, set it up, pay with M-Pesa. No account needed.</p><button id="mine">Manage my bot</button></header>
+<header><h1>Bot<br><b>Host</b></h1><p>Deploy an approved app: choose it, set it up, pay with M-Pesa. No account needed.</p><button id="mine">Manage my bot</button> <button id="theme">Light / dark</button></header>
+<p id="notice" class="notice" hidden></p>
 <div class="steps"><span id="t1" class="on">1 Choose an app</span><span id="t2">2 Set it up</span><span id="t3">3 Deploy</span></div>
 <div id="s1"><input id="q" placeholder="Search approved apps"><div id="bots">Loading apps…</div><div class="row"><button id="prev">Previous</button><span id="pg"></span><button id="next">Next</button></div></div>
 <section id="s2" hidden><h2 id="picked"></h2><p class="hint" id="cost"></p>
+<label id="vwrap" hidden>App version<select id="ver"></select></label>
 <label>App name<input id="name" placeholder="Shown in your workspace"></label>
 <label>Node.js version<select id="node"><option>24</option><option>26</option><option>22</option><option>20</option><option>18</option></select></label>
 <label>Description (optional)<textarea id="desc" rows="2"></textarea></label>
@@ -30,7 +36,7 @@ button:disabled{opacity:.5}.hint{font-size:.85rem;opacity:.75;margin:0 0 8px}.ro
 <label>M-Pesa number<input id="phone" inputmode="tel" placeholder="0712345678"></label>
 <div class="row"><button id="back">Back</button><button id="buy">Pay and deploy</button></div></section>
 <section id="s3" hidden><h2>Deploy and manage</h2><p>Keep your order code. It is the only way back to your bot.</p><input id="code" placeholder="Order code">
-<button id="track">Check order</button><div class="two"><button data-a="info">Status</button><button data-a="logs">Logs</button><button data-a="restart">Restart</button><button data-a="stop">Stop</button></div><pre id="out"></pre><button id="more">Deploy another app</button></section>
+<button id="copy">Copy order code</button><button id="track">Check order</button><div class="two"><button data-a="info">Status</button><button data-a="logs">Logs</button><button data-a="restart">Restart</button><button data-a="stop">Stop</button></div><pre id="out"></pre><button id="more">Deploy another app</button></section>
 <script>
 let all=[],sel,page=0,timer;const PER=6;
 const say=m=>$("out").textContent=m;
@@ -38,15 +44,19 @@ function step(n){[1,2,3].forEach(i=>{$("s"+i).hidden=i!==n;$("t"+i).className=i<
 function link(p,label,u){if(typeof u==="string"&&u.startsWith("https://")){const a=el("a",label,p);a.href=u;a.target="_blank";a.rel="noopener"}}
 function list(){const q=$("q").value.toLowerCase(),f=all.filter(t=>t.name.toLowerCase().includes(q)),pages=Math.max(1,Math.ceil(f.length/PER));page=Math.min(page,pages-1);$("bots").replaceChildren();
 f.slice(page*PER,page*PER+PER).forEach(t=>{const c=el("div","",$("bots"));c.className="bot";el("div",t.name.slice(0,2).toUpperCase(),c).className="av";el("h3",t.name,c);const b=el("div","",c);["GitHub","Web app"].forEach(x=>el("span",x,b).className="badge");
-el("p",t.description||"No description provided.",c);const l=el("div","",c);l.className="links";link(l,"Pair Code",t.pair);link(l,"Tutorial",t.tutorial);link(l,"Repository",t.repo);link(l,"Contact developer",t.contact);
+if(t.sold)el("span",t.sold+" deployed",b).className="badge";el("p",t.description||"No description provided.",c);const l=el("div","",c);l.className="links";link(l,"Pair Code",t.pair);link(l,"Tutorial",t.tutorial);link(l,"Repository",t.repo);link(l,"Contact developer",t.contact);
 el("strong","KES "+t.price,c);const g=el("button",t.available?"Choose this app":"Not available yet",c);g.disabled=!t.available;g.onclick=()=>choose(t)});
 if(!f.length)$("bots").textContent=all.length?"No app matches your search.":"No apps available yet.";
 $("pg").textContent=`${f.length} apps · Page ${page+1} of ${pages}`;$("prev").disabled=page==0;$("next").disabled=page>=pages-1}
-function choose(t){sel=t;$("picked").textContent=t.name;$("cost").textContent=`KES ${t.price}, paid by M-Pesa before deployment starts.`;$("buy").textContent=`Pay KES ${t.price} and deploy`;$("keys").replaceChildren();
-t.keys.forEach(k=>{const w=el("label","",$("keys"));el("strong",k+" (required)",w);const i=el("input","",w);i.dataset.k=k;if(t.hints&&t.hints[k])el("div",t.hints[k],w).className="hint"});step(2)}
+function choose(t){sel=t;$("picked").textContent=t.name;$("cost").textContent=`KES ${t.price}, paid by M-Pesa before deployment starts.`;$("buy").textContent=`Pay KES ${t.price} and deploy`;$("keys").replaceChildren();const vs=t.versions||[];$("vwrap").hidden=vs.length<2;$("ver").replaceChildren();vs.forEach((v,i)=>el("option",v,$("ver")).value=i);
+t.keys.forEach(k=>{const w=el("label","",$("keys"));el("strong",k+" (required)",w);const i=el("input","",w);i.dataset.k=k;const p=t.prefixes&&t.prefixes[k]&&t.prefixes[k].length?"Must begin with "+t.prefixes[k].join(" or "):"",x=[t.hints&&t.hints[k],p].filter(Boolean).join(". ");if(x)el("div",x,w).className="hint"});step(2)}
 async function track(){clearTimeout(timer);const c=$("code").value.trim();if(!c)return;try{const o=await api("/api/order/"+encodeURIComponent(c));say([`${o.bot}: ${o.status.replace("_"," ")}`,o.receipt&&"Receipt: "+o.receipt,o.progress!=null&&"Progress: "+o.progress+"%",o.message,o.error,o.status=="deploy_failed"&&"You paid. Send this code to the site owner for a retry."].filter(Boolean).join("\n"));if(o.status=="pending"||o.status=="starting"||(o.status=="deploying"&&o.progress!=null&&o.progress<100))timer=setTimeout(track,5000)}catch(e){say(e.message)}}
-$("buy").onclick=async()=>{const b=$("buy");b.disabled=true;try{const config={};$("keys").querySelectorAll("input").forEach(i=>config[i.dataset.k]=i.value);step(3);say("Checking the app, then sending the M-Pesa prompt…");const r=await api("/api/pay",{template:sel.id,botName:$("name").value,phone:$("phone").value,nodeVersion:$("node").value,description:$("desc").value,config});$("code").value=r.code;try{localStorage.code=r.code}catch{}alert("Enter your M-Pesa PIN on your phone. Save your order code: "+r.code);track()}catch(e){say(e.message);step(2);alert(e.message)}b.disabled=false};
-$("track").onclick=track;$("back").onclick=()=>step(1);$("more").onclick=()=>step(1);$("mine").onclick=()=>step(3);
+$("buy").onclick=async()=>{const b=$("buy");b.disabled=true;try{const config={};$("keys").querySelectorAll("input").forEach(i=>config[i.dataset.k]=i.value);step(3);say("Checking the app, then sending the M-Pesa prompt…");const r=await api("/api/pay",{template:sel.id,botName:$("name").value,phone:$("phone").value,nodeVersion:$("node").value,version:$("vwrap").hidden?undefined:$("ver").value,description:$("desc").value,config});$("code").value=r.code;try{localStorage.code=r.code}catch{}alert("Enter your M-Pesa PIN on your phone. Save your order code: "+r.code);track()}catch(e){say(e.message);step(2);alert(e.message)}b.disabled=false};
+$("track").onclick=track;
+$("copy").onclick=()=>navigator.clipboard.writeText($("code").value).then(()=>say("Order code copied."),()=>say("Copy it by hand."));
+$("theme").onclick=()=>{const d=document.documentElement,dark=(d.dataset.theme||(matchMedia("(prefers-color-scheme:dark)").matches?"dark":"light"))==="dark";d.dataset.theme=dark?"light":"dark";try{localStorage.theme=d.dataset.theme}catch{}};
+try{if(localStorage.theme)document.documentElement.dataset.theme=localStorage.theme}catch{}
+api("/api/notice").then(n=>{if(n.text){$("notice").textContent=n.text;$("notice").hidden=false}}).catch(()=>{});$("back").onclick=()=>step(1);$("more").onclick=()=>step(1);$("mine").onclick=()=>step(3);
 $("prev").onclick=()=>{page--;list()};$("next").onclick=()=>{page++;list()};$("q").oninput=()=>{page=0;list()};
 document.querySelectorAll("[data-a]").forEach(b=>b.onclick=async()=>{clearTimeout(timer);try{say((await api(`/api/order/${encodeURIComponent($("code").value.trim())}/${b.dataset.a}`,{})).text)}catch(e){say(e.message)}});
 try{$("code").value=localStorage.code||""}catch{}
