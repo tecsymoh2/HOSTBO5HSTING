@@ -15,7 +15,7 @@ def cfg_int(name, default):
 app = Flask(__name__, template_folder="templates")
 app.secret_key = clean("SECRET_KEY") or secrets.token_hex(32)
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SECURE=True, SESSION_COOKIE_SAMESITE="Lax",
-                  PERMANENT_SESSION_LIFETIME=timedelta(days=14), MAX_CONTENT_LENGTH=64 * 1024)
+                  PERMANENT_SESSION_LIFETIME=timedelta(days=14), MAX_CONTENT_LENGTH=1024 * 1024)
 MARTIAN = (clean("MARTIAN_BASE_URL") or "https://martianhosting.net").rstrip("/")
 if not MARTIAN.endswith("/api/v1"): MARTIAN += "/api/v1"
 TECHLAND = "https://techland-stk.vercel.app/api/v1"
@@ -103,6 +103,43 @@ def norm(code): return re.sub(r"[^A-Z0-9]", "", str(code or "").upper())[:20]
 def now(): return int(time.time())
 def whole(v, lo, hi): return int(v) if str(v).isdigit() and lo <= int(v) <= hi else None
 
+def cached(key, ttl, fn):
+    raw = db("GET", "c:" + key)
+    if raw: return json.loads(raw)
+    val = fn(); db("SET", "c:" + key, json.dumps(val), "EX", ttl)
+    return val
+def uncache():
+    for k in ("templates", "status", "pub"): db("DEL", "c:" + k)
+def public_json(data, secs):
+    r = jsonify(data); r.headers["Cache-Control"] = f"public, s-maxage={secs}, stale-while-revalidate={secs * 4}"
+    return r
+
+def mail_on(): return bool(clean("RESEND_API_KEY") and clean("MAIL_FROM"))
+def site(): return clean("SITE_URL").rstrip("/") or request.host_url.rstrip("/")
+def send_mail(to, subject, text):
+    if not mail_on(): return False
+    try: return requests.post("https://api.resend.com/emails", headers={"Authorization": "Bearer " + clean("RESEND_API_KEY")},
+                              json={"from": clean("MAIL_FROM"), "to": [to], "subject": subject, "text": text}, timeout=8).ok
+    except requests.RequestException: return False
+def sms_on(): return bool(clean("AT_USERNAME") and clean("AT_API_KEY"))
+def send_sms(phone, text):
+    if not sms_on(): return False
+    base = "https://api.sandbox.africastalking.com" if clean("AT_USERNAME") == "sandbox" else "https://api.africastalking.com"
+    data = {"username": clean("AT_USERNAME"), "to": "+" + phone, "message": text[:300]}
+    if clean("AT_SENDER"): data["from"] = clean("AT_SENDER")
+    try: return requests.post(base + "/version1/messaging", headers={"apiKey": clean("AT_API_KEY"), "Accept": "application/json"}, data=data, timeout=8).ok
+    except requests.RequestException: return False
+
+def tiers():
+    raw = db("GET", "tiers")
+    return json.loads(raw) if raw else [{"min": 100, "pct": 10}, {"min": 200, "pct": 15}, {"min": 500, "pct": 20}]
+def tiers_text(): return ",".join(f"{t['min']}:{t['pct']}" for t in tiers())
+def bonus_for(n): return n * max([t["pct"] for t in tiers() if n >= t["min"]] or [0]) // 100
+def margin():
+    try: cost = float(clean("MARTIAN_CREDIT_KES")) * DAILY
+    except ValueError: return None
+    return {"revenue": DAILY * COIN_KES, "cost": cost, "profit": DAILY * COIN_KES - cost}
+
 def alert(text):
     tok, chat = clean("TELEGRAM_BOT_TOKEN"), clean("TELEGRAM_CHAT_ID")
     if tok and chat:
@@ -187,12 +224,20 @@ def sales_state():
     return False, ""
 
 # ============================== accounts ==============================
-def notify(uid, title, text):
+def notify(uid, title, text, email=False):
     db("LPUSH", "notes:" + uid, json.dumps({"ts": now(), "title": title, "text": text})); db("LTRIM", "notes:" + uid, 0, 99)
+    if email and mail_on():
+        u = load("user:" + uid)
+        if u and u.get("verified") and db("INCR", "mailcap:" + time.strftime("%Y-%m-%d")) <= 300: send_mail(u["email"], "BOT HOST: " + title, text + "\n\n" + site())
+
+def alert_user(uid, title, text):
+    notify(uid, title, text, email=True)
+    u = load("user:" + uid)
+    if u and u.get("sms") and u.get("phone") and db("SET", "smsd:" + uid, 1, "NX", "EX", 72000): send_sms(u["phone"], f"BOT HOST: {title}. {text}")
 
 def me(required=True):
     u = load("user:" + session["uid"]) if session.get("uid") else None
-    if not u or u.get("banned"):
+    if not u or u.get("banned") or session.get("pwv", 0) != u.get("pwv", 0):
         session.pop("uid", None)
         if required: raise Fail("Please sign in.", 401)
         return None
@@ -209,7 +254,8 @@ def unread(u):
     return sum(1 for i in items if i["ts"] > u.get("seen", 0))
 
 def me_payload(u):
-    return {"user": {"username": u["username"], "email": u["email"], "created": u["created"]}, "coins": coins(u["id"]), "unread": unread(u)}
+    return {"user": {"username": u["username"], "email": u["email"], "created": u["created"]}, "coins": coins(u["id"]), "unread": unread(u),
+            "verified": bool(u.get("verified")), "mail": mail_on(), "phone": u.get("phone", ""), "sms": bool(u.get("sms"))}
 
 @app.post("/api/register")
 def register():
@@ -225,12 +271,14 @@ def register():
         db("DEL", "email:" + email); raise Fail("That username is taken.")
     ref = db("GET", "uname:" + str(d.get("ref", "")).strip().lower()) if d.get("ref") else None
     u = {"id": uid, "username": name, "email": email, "pw": generate_password_hash(pw, method="pbkdf2:sha256"),
-         "created": now(), "seen": now(), "ref_by": ref or ""}
+         "created": now(), "seen": now(), "ref_by": ref or "", "pwv": 0,
+         "ip": hashlib.sha256((ip() + clean("SECRET_KEY")).encode()).hexdigest()[:12]}
     save("user:" + uid, u); db("RPUSH", "users", uid)
-    bonus = cfg_int("SIGNUP_BONUS", 10)
-    if bonus: credit(uid, bonus, "Welcome bonus", "bonus")
-    notify(uid, "Welcome to BOT HOST", f"Your account is ready. We added {bonus} free coins so you can try a bot. Deploying is free; each running bot costs {DAILY} coins a day.")
-    session.clear(); session["uid"] = uid; session.permanent = True
+    if mail_on():
+        tok = secrets.token_urlsafe(24); db("SET", "verify:" + tok, uid, "EX", 604800)
+        send_mail(email, "Verify your BOT HOST email", f"Welcome {name}! Please confirm your email:\n{site()}/#/verify?t={tok}")
+    notify(uid, "Welcome to BOT HOST", f"Your account is ready. Buy coins in Wallet, then deploy for free. Each running bot costs {DAILY} coins a day.")
+    session.clear(); session["uid"] = uid; session["pwv"] = 0; session.permanent = True
     return jsonify(me_payload(u))
 
 @app.post("/api/login")
@@ -242,7 +290,7 @@ def login():
     u = load("user:" + uid) if uid else None
     if not u or not check_password_hash(u["pw"], str(d.get("password", ""))): raise Fail("Wrong email, username or password.", 401)
     if u.get("banned"): raise Fail("This account has been suspended. Contact support.", 403)
-    session.clear(); session["uid"] = uid; session.permanent = True
+    session.clear(); session["uid"] = uid; session["pwv"] = u.get("pwv", 0); session.permanent = True
     return jsonify(me_payload(u))
 
 @app.post("/api/logout")
@@ -260,7 +308,8 @@ def password():
     d = body()
     if not check_password_hash(u["pw"], str(d.get("old", ""))): raise Fail("Your current password is wrong.")
     if not 8 <= len(str(d.get("new", ""))) <= 100: raise Fail("New password must be 8 to 100 characters.")
-    u["pw"] = generate_password_hash(str(d["new"]), method="pbkdf2:sha256"); save("user:" + u["id"], u)
+    u["pw"] = generate_password_hash(str(d["new"]), method="pbkdf2:sha256"); u["pwv"] = u.get("pwv", 0) + 1
+    save("user:" + u["id"], u); session["pwv"] = u["pwv"]
     return jsonify(ok=True)
 
 @app.get("/api/notifications")
@@ -272,6 +321,85 @@ def notifications():
     out = [{**i, "new": i["ts"] > u.get("seen", 0)} for i in items[:50]]
     u["seen"] = now(); save("user:" + u["id"], u)
     return jsonify(out)
+
+# ---- email verification, password reset, profile, data export, account deletion
+def send_verify(u):
+    tok = secrets.token_urlsafe(24); db("SET", "verify:" + tok, u["id"], "EX", 604800)
+    return send_mail(u["email"], "Verify your BOT HOST email", f"Confirm your email:\n{site()}/#/verify?t={tok}")
+
+@app.post("/api/verify")
+def verify():
+    limit("verify", 20, 3600)
+    tok = re.sub(r"[^\w-]", "", str(body().get("token", "")))
+    uid = db("GET", "verify:" + tok) if tok else None
+    u = load("user:" + uid) if uid else None
+    if not u: raise Fail("This verification link is invalid or has expired.")
+    u["verified"] = True; save("user:" + uid, u); db("DEL", "verify:" + tok)
+    return jsonify(ok=True)
+
+@app.post("/api/verify/resend")
+def verify_resend():
+    u = me(); limit("vresend", 3, 3600, u["id"])
+    if not mail_on() or u.get("verified"): raise Fail("Nothing to verify.")
+    send_verify(u)
+    return jsonify(ok=True)
+
+@app.post("/api/forgot")
+def forgot():
+    limit("forgot", 5, 3600)
+    email = str(body().get("email", "")).strip().lower()
+    uid = db("GET", "email:" + email) if email else None
+    if uid and mail_on():
+        tok = secrets.token_urlsafe(24); db("SET", "reset:" + tok, uid, "EX", 3600)
+        send_mail(email, "Reset your BOT HOST password", f"Use this link within 1 hour:\n{site()}/#/reset?t={tok}\nIf you did not ask for this, ignore this email.")
+    return jsonify(message="If that email has an account, we sent a reset link." if mail_on() else "Password reset by email is not set up yet. Use the Help button to contact support.")
+
+@app.post("/api/reset")
+def reset():
+    limit("reset", 10, 3600)
+    d = body()
+    tok = re.sub(r"[^\w-]", "", str(d.get("token", "")))
+    uid = db("GET", "reset:" + tok) if tok else None
+    u = load("user:" + uid) if uid else None
+    pw = str(d.get("password", ""))
+    if not u: raise Fail("This reset link is invalid or has expired.")
+    if not 8 <= len(pw) <= 100: raise Fail("Password must be 8 to 100 characters.")
+    u.update(pw=generate_password_hash(pw, method="pbkdf2:sha256"), pwv=u.get("pwv", 0) + 1, verified=True)
+    save("user:" + uid, u); db("DEL", "reset:" + tok)
+    return jsonify(ok=True)
+
+@app.post("/api/profile")
+def profile():
+    u = me(); d = body()
+    phone = re.sub(r"[\s-]", "", str(d.get("phone", "")))
+    if phone:
+        if not re.fullmatch(r"(\+?254|0)[17]\d{8}", phone): raise Fail("Enter a valid phone number.")
+        phone = re.sub(r"^(\+?254|0)", "254", phone)
+    u["phone"], u["sms"] = phone, bool(d.get("sms")) and bool(phone)
+    save("user:" + u["id"], u)
+    return jsonify(ok=True)
+
+@app.get("/api/export")
+def export_me():
+    u = me()
+    data = {"account": {k: v for k, v in u.items() if k not in ("pw", "ip")}, "coins": coins(u["id"]),
+            "transactions": [json.loads(x) for x in db("LRANGE", "tx:" + u["id"], 0, 99) or []],
+            "notifications": [json.loads(x) for x in db("LRANGE", "notes:" + u["id"], 0, 99) or []],
+            "bots": [bot_view(b) for b in my_bots(u["id"])]}
+    return Response(json.dumps(data, indent=1), mimetype="application/json", headers={"Content-Disposition": "attachment; filename=my-bothost-data.json"})
+
+@app.post("/api/account/delete")
+def delete_account():
+    u = me(); limit("delacc", 3, 3600, u["id"])
+    if not check_password_hash(u["pw"], str(body().get("password", ""))): raise Fail("Wrong password.")
+    bots = my_bots(u["id"])
+    for b in bots:
+        if b["status"] not in ("deleted", "failed") and not safe(delete_bot, b): raise Fail("Could not delete your bots right now. Try again in a few minutes.", 502)
+    for b in bots: db("LREM", "allbots", 0, b["id"]); db("DEL", "bot:" + b["id"])
+    for k in ("user:", "wallet:", "notes:", "tx:", "ubots:", "utopups:", "utickets:"): db("DEL", k + u["id"])
+    db("DEL", "email:" + u["email"]); db("DEL", "uname:" + u["username"].lower()); db("LREM", "users", 0, u["id"])
+    session.clear(); alert(f"Account deleted: {u['username']}")
+    return jsonify(ok=True)
 
 # ============================== apps (catalog) ==============================
 def parse_fields(d):
@@ -309,8 +437,7 @@ def hmap(key):
     raw = db("HGETALL", key) or []
     return {raw[i]: raw[i + 1] for i in range(0, len(raw) - 1, 2)}
 
-@app.get("/api/templates")
-def list_templates():
+def build_templates():
     sold, icons, rates = hmap("sales"), hmap("icons"), hmap("ratings")
     pk = ("id", "name", "description", "keys", "available", "hints", "prefixes", "repo", "pair", "tutorial", "contact", "category", "featured")
     out = []
@@ -320,7 +447,10 @@ def list_templates():
                     "versions": [v["label"] for v in t.get("versions") or []], "sold": int(sold.get(t["id"], 0)), "reviews": n,
                     "rating": round(int(rates.get(t["id"] + ":sum", 0)) / n, 1) if n else 0,
                     "icon": f"/api/icon/{t['id']}?v={icons[t['id']]}" if t["id"] in icons else ""})
-    return jsonify(sorted(out, key=lambda t: (not t["featured"], -t["sold"])))
+    return sorted(out, key=lambda t: (not t["featured"], -t["sold"]))
+
+@app.get("/api/templates")
+def list_templates(): return public_json(cached("templates", 60, build_templates), 30)
 
 @app.get("/api/icon/<iid>")
 def icon(iid):
@@ -330,11 +460,12 @@ def icon(iid):
     return Response(base64.b64decode(m.group(2)), mimetype="image/" + m.group(1),
                     headers={"Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff"})
 
-@app.get("/api/status")
-def status():
+def build_status():
     paused, reason = sales_state()
-    return jsonify(paused=paused, reason=reason, support=db("GET", "support") or "", notice=db("GET", "notice") or "",
-                   bonus=cfg_int("SIGNUP_BONUS", 10), daily=DAILY, coin_kes=COIN_KES, max_bots=cfg_int("MAX_BOTS", 5), grace_days=GRACE // 86400)
+    return dict(paused=paused, reason=reason, support=db("GET", "support") or "", notice=db("GET", "notice") or "", daily=DAILY, coin_kes=COIN_KES, max_bots=cfg_int("MAX_BOTS", 5), grace_days=GRACE // 86400, tiers=tiers(), mail=mail_on(), sms=sms_on())
+
+@app.get("/api/status")
+def status(): return public_json(cached("status", 30, build_status), 15)
 
 @app.get("/api/reviews/<tid>")
 def reviews(tid): return jsonify([json.loads(x) for x in db("LRANGE", "reviews:" + re.sub(r"[^\w-]", "", tid), 0, 9) or []])
@@ -457,10 +588,10 @@ def advance_topup(tid):
         uid = t["uid"]
         if pay["status"] == "SUCCESS" and int(pay["amount"]) >= t["amount"]:
             if db("SET", "credited:" + tid, 1, "NX"):
-                credit(uid, t["coins"], f"Bought {t['coins']} coins, KES {t['amount']} ({pay.get('receipt') or 'M-Pesa'})", "topup")
+                credit(uid, t["coins"] + t.get("bonus", 0), f"Bought {t['coins']} coins" + (f" +{t['bonus']} bonus" if t.get("bonus") else "") + f", KES {t['amount']} ({pay.get('receipt') or 'M-Pesa'})", "topup")
                 db("LPUSH", "alltopups", json.dumps({"ts": now(), "amount": t["amount"], "coins": t["coins"], "uid": uid})); db("LTRIM", "alltopups", 0, 999)
             t.update(status="done", receipt=pay.get("receipt")); save("topup:" + tid, t)
-            notify(uid, "Coins added", f"{t['coins']} coins were added to your wallet (KES {t['amount']}).")
+            notify(uid, "Coins added", f"{t['coins'] + t.get('bonus', 0)} coins were added to your wallet (KES {t['amount']}).")
             u = load("user:" + uid)
             if u.get("ref_by") and not u.get("ref_paid"):
                 bonus = cfg_int("REFERRAL_COINS", 10)
@@ -496,7 +627,7 @@ def topup():
     tid = secrets.token_urlsafe(10)
     res = call(TECHLAND, "TECHLAND_KEY", "POST", "/payments", headers={"Idempotency-Key": "T" + tid},
                json={"phone": phone, "amount": n * COIN_KES, "reference": "BOTHOST", "external_ref": "T" + tid})
-    save("topup:" + tid, {"id": tid, "uid": u["id"], "coins": n, "amount": n * COIN_KES, "payment": res["id"], "status": "pending", "ts": now()})
+    save("topup:" + tid, {"id": tid, "uid": u["id"], "coins": n, "bonus": bonus_for(n), "amount": n * COIN_KES, "payment": res["id"], "status": "pending", "ts": now()})
     db("LPUSH", "utopups:" + u["id"], tid)
     return jsonify(ok=True, amount=n * COIN_KES)
 
@@ -567,23 +698,23 @@ def cron():
                     b.update(status="paused", paused_at=t0); b.pop("warned", None)
                     if not safe(stop_bot, b): b["stop_pending"] = True
                     save("bot:" + b["id"], b); stat["paused"] += 1
-                    notify(uid, "Bot paused: out of coins", f"{b['name']} was paused because your wallet is empty. Add coins within {GRACE // 86400} days or it will be deleted.")
+                    alert_user(uid, "Bot paused: out of coins", f"{b['name']} was paused because your wallet is empty. Add coins within {GRACE // 86400} days or it will be deleted.")
             elif st == "paused":
                 age = t0 - b.get("paused_at", t0)
                 if b.get("stop_pending") and safe(stop_bot, b): b.pop("stop_pending"); save("bot:" + b["id"], b)
                 if age >= GRACE:
                     if safe(delete_bot, b):
                         b.update(status="deleted", deleted_at=t0); save("bot:" + b["id"], b); stat["deleted"] += 1
-                        notify(uid, "Bot deleted", f"{b['name']} was deleted after {GRACE // 86400} days without coins.")
+                        alert_user(uid, "Bot deleted", f"{b['name']} was deleted after {GRACE // 86400} days without coins.")
                 elif age >= GRACE - 86400 and not b.get("warned"):
                     b["warned"] = True; save("bot:" + b["id"], b)
-                    notify(uid, "Last chance", f"{b['name']} will be deleted within 24 hours unless you add coins.")
+                    alert_user(uid, "Last chance", f"{b['name']} will be deleted within 24 hours unless you add coins.")
             elif st == "deleted" and t0 - b.get("deleted_at", t0) > 30 * 86400:
                 db("LREM", "allbots", 0, b["id"]); db("DEL", "bot:" + b["id"])
         except (Fail, requests.RequestException): continue
     for uid, names in charged.items():
         n = coins(uid); per = DAILY * len(names)
-        notify(uid, "Daily maintenance", f"{per} coins charged for {len(names)} bot(s). Balance: {n} coins." + (f" Low balance: about {n // per} day(s) left. Buy coins so your bots don't pause." if n < per * 3 else ""))
+        (alert_user if n < per * 3 else notify)(uid, "Daily maintenance", f"{per} coins charged for {len(names)} bot(s). Balance: {n} coins." + (f" Low balance: about {n // per} day(s) left. Buy coins so your bots don't pause." if n < per * 3 else ""))
     alert(f"Billing {day}: {stat['charged']} coins charged, {stat['paused']} paused, {stat['deleted']} deleted.")
     return jsonify(stat)
 
@@ -620,7 +751,7 @@ def admin(action):
             k = time.strftime("%Y-%m-%d", time.gmtime(x["ts"])); daily[k] = daily.get(k, 0) + x["amount"]
         c = credits()
         return jsonify(users=db("LLEN", "users"), bots=counts, revenue=sorted(daily.items())[-14:], total=sum(daily.values()), credits=c,
-                       paused=bool(db("GET", "paused")), log=[json.loads(x) for x in db("LRANGE", "adminlog", 0, 7) or []], totp=bool(clean("ADMIN_TOTP_SECRET")))
+                       paused=bool(db("GET", "paused")), log=[json.loads(x) for x in db("LRANGE", "adminlog", 0, 7) or []], totp=bool(clean("ADMIN_TOTP_SECRET")), margin=margin(), mail=mail_on(), sms=sms_on())
     if action == "users":
         users = mload("user:", db("LRANGE", "users", 0, 199) or [])
         wallets = db("MGET", *["wallet:" + u["id"] for u in users]) if users else []
@@ -630,7 +761,8 @@ def admin(action):
     if action == "tickets": return jsonify(mload("ticket:", db("LRANGE", "tickets", 0, 49) or []))
     if action == "settings":
         return jsonify(notice=db("GET", "notice") or "", support=db("GET", "support") or "", reviews=[json.loads(x) for x in db("LRANGE", "allreviews", 0, 29) or []],
-                       announcements=[json.loads(x) for x in db("LRANGE", "announcements", 0, 9) or []])
+                       announcements=[json.loads(x) for x in db("LRANGE", "announcements", 0, 9) or []],
+                       tiers=tiers_text(), legal={k: legal_text(k) for k in LEGAL})
     msg = None
     if action in ("adjust", "ban", "unban", "resetpw"):
         u = load("user:" + clip(d.get("id"), 20))
@@ -720,14 +852,35 @@ def admin(action):
         data = d.get("data") or {}
         if isinstance(data.get("extra"), list): save("extra", data["extra"])
         if isinstance(data.get("settings"), dict): save("settings", data["settings"])
+        have = db("LRANGE", "users", 0, -1) or []
+        for u in data.get("users") or []:
+            if isinstance(u, dict) and re.fullmatch(r"[0-9a-f]{12}", str(u.get("id", ""))) and u.get("email") and u.get("username"):
+                save("user:" + u["id"], u); db("SET", "email:" + u["email"], u["id"]); db("SET", "uname:" + u["username"].lower(), u["id"])
+                if u["id"] not in have: db("RPUSH", "users", u["id"])
+        for uid, n in (data.get("wallets") or {}).items():
+            if re.fullmatch(r"[0-9a-f]{12}", str(uid)) and isinstance(n, int): db("SET", "wallet:" + uid, n)
+    elif action == "tiers":
+        out = []
+        for part in str(d.get("text", "")).split(","):
+            m, _, p = part.partition(":")
+            if whole(m.strip(), 1, 5000) and whole(p.strip(), 1, 100): out.append({"min": int(m), "pct": int(p)})
+        db("SET", "tiers", json.dumps(sorted(out, key=lambda t: t["min"])))
+    elif action == "legal":
+        kind, text = clip(d.get("kind"), 20), clip(d.get("text"), 6000).strip()
+        if kind not in LEGAL: raise Fail("Unknown page.")
+        db("SET", "legal:" + kind, text) if text else db("DEL", "legal:" + kind)
     elif action == "logout": session.pop("admin", None)
     else: raise Fail("Unknown action.", 404)
+    uncache()
     return jsonify(ok=True, password=msg)
 
 @app.get("/admin/backup.json")
 def backup():
     if not admin_ok(): raise Fail("Sign in first.", 401)
-    return Response(json.dumps({"extra": load("extra") or [], "settings": load("settings") or {}}), mimetype="application/json",
+    ids = db("LRANGE", "users", 0, -1) or []
+    wl = db("MGET", *["wallet:" + i for i in ids]) if ids else []
+    return Response(json.dumps({"extra": load("extra") or [], "settings": load("settings") or {}, "users": mload("user:", ids),
+                                "wallets": {i: int(w or 0) for i, w in zip(ids, wl)}}), mimetype="application/json",
                     headers={"Content-Disposition": "attachment; filename=bothost-backup.json"})
 
 @app.get("/admin/export.csv")
@@ -754,10 +907,37 @@ LEGAL = {
 def home(): return render_template("index.html")
 @app.get("/admin")
 def admin_page(): return render_template("admin.html")
+def legal_text(kind): return db("GET", "legal:" + kind) or "\n".join(LEGAL[kind][1])
+
 @app.get("/<kind>")
 def legal(kind):
     if kind not in LEGAL: raise Fail("Page not found.", 404)
-    return render_template("legal.html", title=LEGAL[kind][0], lines=LEGAL[kind][1])
+    return render_template("legal.html", title=LEGAL[kind][0], lines=[l for l in legal_text(kind).split("\n") if l.strip()])
+
+@app.get("/status")
+def status_page(): return render_template("status.html")
+
+@app.get("/api/public-status")
+def public_status():
+    def build():
+        paused, reason = sales_state()
+        running = sum(1 for b in mload("bot:", db("LRANGE", "allbots", 0, -1) or []) if b["status"] == "running")
+        return {"running": running, "deployments": "paused" if paused else "open", "reason": reason, "time": now()}
+    return public_json(cached("pub", 300, build), 60)
+
+@app.get("/app/<aid>")
+def app_page(aid):
+    t = next((t for t in templates() if t["id"] == re.sub(r"[^\w-]", "", aid)), None)
+    if not t: raise Fail("App not found.", 404)
+    return render_template("appview.html", t=t, base=site(), daily=DAILY)
+
+@app.get("/sitemap.xml")
+def sitemap():
+    urls = [site() + "/", site() + "/status"] + [f"{site()}/app/{t['id']}" for t in templates()]
+    return Response('<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join(f"<url><loc>{u}</loc></url>" for u in urls) + "</urlset>", mimetype="application/xml")
+
+@app.get("/robots.txt")
+def robots(): return Response(f"User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\nSitemap: {site()}/sitemap.xml\n", mimetype="text/plain")
 
 @app.get("/manifest.webmanifest")
 def manifest():
