@@ -1,0 +1,4 @@
+{% extends "base.html" %}{% block main %}
+<h1>BOT HOST status</h1><section><h2 id="d">Checking…</h2><p id="r"></p><p id="n"></p></section><p><a href="/">← Back to BOT HOST</a></p>
+<script>api("/api/public-status").then(s=>{$("d").textContent=s.deployments=="open"?"✅ All systems running":"⚠️ New deployments are paused";$("r").textContent=s.reason||"";$("n").textContent=s.running+" bots running now"}).catch(e=>$("d").textContent="Status unavailable")</script>
+{% endblock %}

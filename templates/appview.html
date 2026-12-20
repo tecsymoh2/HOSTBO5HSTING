@@ -1,0 +1,8 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{ t.name }} bot hosting · BOT HOST</title>
+<meta name="description" content="{{ t.description or ('Deploy ' ~ t.name ~ ' on BOT HOST.') }} Free to deploy, {{ daily }} coins a day.">
+<meta property="og:type" content="website"><meta property="og:title" content="{{ t.name }} on BOT HOST"><meta property="og:description" content="{{ t.description or ('Deploy ' ~ t.name ~ ' for free.') }}">
+<meta property="og:url" content="{{ base }}/app/{{ t.id }}"><meta property="og:image" content="{{ base }}/api/icon/{{ t.id }}"><link rel="canonical" href="{{ base }}/app/{{ t.id }}">
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:640px;margin:40px auto;padding:0 16px;background:#f3f0e5;color:#10271d}a.b{display:inline-block;background:#0c6b41;color:#fff;padding:12px 22px;border-radius:999px;font-weight:700;text-decoration:none}</style></head>
+<body><h1>{{ t.name }}</h1><p>{{ t.description or 'A WhatsApp bot ready to deploy.' }}</p><p>Deploying is free. A running bot costs {{ daily }} coins a day.</p>
+<p><a class="b" href="/#/a/{{ t.id }}">Deploy {{ t.name }} free</a></p><p><a href="/">← All apps on BOT HOST</a></p></body></html>

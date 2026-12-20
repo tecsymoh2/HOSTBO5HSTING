@@ -29,17 +29,17 @@ button.ghost,.chip{background:transparent;color:var(--ink);border-color:var(--li
 .warn{background:#ffe9c4;color:#4a3000;border-radius:10px;padding:8px 12px;margin:8px 0}.banner{border-radius:12px;padding:10px 14px;font-weight:600;margin:8px 0;background:var(--lime);color:#10271d}
 .n{border-left:4px solid var(--line);padding:6px 12px;margin:8px 0}.n.new{border-color:var(--go);background:var(--card)}
 #toast{position:fixed;left:12px;right:12px;bottom:70px;z-index:40;display:grid;gap:6px}#toast div{background:#10271d;color:#fff;padding:10px 14px;border-radius:12px}
-.view[hidden]{display:none}footer{opacity:.7;font-size:.85rem;margin-top:30px}@media print{ #side,.top,.noprint{display:none}}
+.view[hidden]{display:none}table{width:100%;border-collapse:collapse}th,td{border-bottom:1px solid var(--line);padding:6px;text-align:left;font-size:.9rem}footer{opacity:.7;font-size:.85rem;margin-top:30px}@media print{ #side,.top,.noprint{display:none}}
 </style>{% endblock %}
 {% block main %}
 <div id="app"><nav id="side"><b>BOT HOST</b></nav><div id="main">
-<div class="top"><button class="ghost" id="chip" hidden></button><button class="ghost" id="theme" aria-label="Light or dark">◐</button><button class="ghost" id="sup" hidden>Help</button></div>
+<div class="top"><button class="ghost" id="chip" hidden></button><button class="ghost" id="lang">SW</button><button class="ghost" id="theme" aria-label="Light or dark">◐</button><button class="ghost" id="sup" hidden>Help</button></div>
 <div id="banner"></div>
-<section class="view" id="v-lib"><header class="hero"><h1>Host your bot<br><b>pay as you go</b></h1><p>Deploying is free. Pay only <span id="dly">5</span> coins a day per running bot. 1 coin = KES <span id="ckes">5</span>.</p><button id="cta">Create free account</button></header>
-<div class="tools"><input id="q" placeholder="Search apps"><select id="sort"><option value="pop">Most popular</option><option value="top">Top rated</option></select></div><div id="cats"></div><div id="bots" class="grid"></div>
+<section class="view" id="v-lib"><header class="hero"><h1>Host your bot<br><b>pay as you go</b></h1><p id="sub"></p><button id="cta">Create free account</button></header>
+<div class="tools"><input id="q" placeholder="Search apps"><select id="sort"><option value="pop">Most popular</option><option value="top">Top rated</option></select></div><div id="cats"></div><div id="cmp" class="panel" hidden></div><div id="bots" class="grid"></div>
 <div class="row"><button class="ghost" id="prev">Previous</button><span id="pg"></span><button class="ghost" id="next">Next</button></div></section>
 <section class="view" id="v-auth" hidden><div class="panel" style="max-width:420px;margin:20px auto"><div class="row"><button id="tl">Sign in</button><button class="ghost" id="tr">Create account</button></div>
-<div id="fl"><h2>Welcome back</h2><input id="li" placeholder="Email or username" autocomplete="username"><input id="lp" type="password" placeholder="Password" autocomplete="current-password"><button class="full" id="lgo">Sign in</button></div>
+<div id="fl"><h2>Welcome back</h2><input id="li" placeholder="Email or username" autocomplete="username"><input id="lp" type="password" placeholder="Password" autocomplete="current-password"><button class="full" id="lgo">Sign in</button><p class="hint"><a href="#" id="fg">Forgot password?</a></p><div id="ff" hidden><input id="fe" type="email" placeholder="Your email"><button class="full" id="fgo">Send reset link</button></div></div>
 <div id="fr" hidden><h2>Create your account</h2><input id="re" type="email" placeholder="Email" autocomplete="email"><input id="ru" placeholder="Username" autocomplete="username"><input id="rp" type="password" placeholder="Password (8+ characters)" autocomplete="new-password"><input id="rr" placeholder="Referral username (optional)"><p class="hint">By creating an account you accept the <a href="/terms">terms</a> and <a href="/privacy">privacy policy</a>.</p><button class="full" id="rgo">Create account</button></div></div></section>
 <section class="view" id="v-dash" hidden><h2>Overview</h2><div class="cards"><div class="panel"><div class="hint">Wallet</div><div class="stat" id="d1"></div></div><div class="panel"><div class="hint">Running bots</div><div class="stat" id="d2"></div></div><div class="panel"><div class="hint">Cost per day</div><div class="stat" id="d3"></div></div><div class="panel"><div class="hint">Days of coins left</div><div class="stat" id="d4"></div></div></div>
 <div class="row noprint" style="margin-top:12px"><button id="g1">Deploy a bot</button><button class="ghost" id="g2">Buy coins</button></div><div class="panel"><h3>Latest notifications</h3><div id="dn"></div></div></section>
@@ -49,34 +49,50 @@ button.ghost,.chip{background:transparent;color:var(--ink);border-color:var(--li
 <section class="view" id="v-bots" hidden><h2>My apps</h2><div id="mybots"></div></section>
 <section class="view" id="v-wallet" hidden><h2>Wallet</h2><div class="panel"><div class="hint">Balance</div><div class="stat" id="wc"></div><p id="wd" class="hint"></p></div>
 <div class="panel noprint"><h3>Buy coins</h3><div class="row"><button class="chip" data-c="10">10</button><button class="chip" data-c="20">20</button><button class="chip" data-c="50">50</button><button class="chip" data-c="100">100</button></div>
-<div class="row"><input id="wn" type="number" min="10" max="5000" placeholder="Coins"><input id="wp" inputmode="tel" placeholder="M-Pesa number"></div><p class="hint" id="wk"></p><button class="full" id="wbuy">Pay with M-Pesa</button>
+<p class="hint" id="tn"></p><div class="row"><input id="wn" type="number" min="10" max="5000" placeholder="Coins"><input id="wp" inputmode="tel" placeholder="M-Pesa number"></div><p class="hint" id="wk"></p><button class="full" id="wbuy">Pay with M-Pesa</button>
 <h3>Promo code</h3><div class="row"><input id="pc" placeholder="Code"><button id="pgo">Redeem</button></div><p class="hint" id="rl"></p></div>
-<div class="panel"><div class="row"><h3>History</h3><button class="ghost noprint" onclick="print()">Print</button></div><div id="tx"></div></div></section>
+<div class="panel"><h3>Coins spent per day</h3><div id="uc"></div></div><div class="panel"><div class="row"><h3>History</h3><button class="ghost noprint" onclick="print()">Print</button></div><div id="tx"></div></div></section>
 <section class="view" id="v-notes" hidden><h2>Notifications</h2><div id="nl"></div></section>
 <section class="view" id="v-support" hidden><h2>Support</h2><div class="panel"><input id="ts" placeholder="Subject"><textarea id="tt" rows="3" placeholder="How can we help?"></textarea><button id="tgo">Send</button></div><div id="tk"></div></section>
-<section class="view" id="v-settings" hidden><h2>Settings</h2><div class="panel"><p id="acc"></p></div><div class="panel"><h3>Change password</h3><input id="po" type="password" placeholder="Current password"><input id="pn" type="password" placeholder="New password"><button id="pgo2">Save password</button></div><button class="ghost" id="out">Sign out</button></section>
-<footer><a href="/terms">Terms</a> · <a href="/privacy">Privacy</a> · <a href="/refunds">Refunds</a></footer></div></div><div id="toast"></div>
+<section class="view" id="v-settings" hidden><h2>Settings</h2><div class="panel"><p id="acc"></p></div><div class="panel"><h3>Change password</h3><input id="po" type="password" placeholder="Current password"><input id="pn" type="password" placeholder="New password"><button id="pgo2">Save password</button></div><div class="panel"><h3>Contact and alerts</h3><p id="vst" class="hint"></p><button class="ghost" id="rv">Resend verification email</button><div id="smsbox"><input id="ph" inputmode="tel" placeholder="Phone for SMS alerts (07...)"><label><input type="checkbox" id="sm" style="width:auto"> Text me when my coins are low or my bot is paused</label><button id="pf">Save</button></div></div>
+<div class="panel"><h3>Your data</h3><button class="ghost" id="ex">Download my data</button> <button class="ghost" id="del">Delete my account</button></div>
+<button class="ghost" id="out">Sign out</button></section>
+<section class="view" id="v-reset" hidden><div class="panel" style="max-width:420px;margin:20px auto"><h2>Choose a new password</h2><input id="np" type="password" placeholder="New password (8+ characters)"><button class="full" id="rgo2">Save password</button></div></section>
+<footer><a href="/terms">Terms</a> · <a href="/privacy">Privacy</a> · <a href="/refunds">Refunds</a> · <a href="/status">Status</a></footer></div></div><div id="toast"></div>
 <script>
-let U=null,S={coins:0,unread:0},all=[],sel,page=0,cat="",timer,info={};const PER=6;
+let U=null,S={coins:0,unread:0},all=[],sel,page=0,cat="",timer,info={},favOnly=false;const PER=6;
+let FAV=new Set(),CMP=new Set(),LANG="en";try{FAV=new Set(JSON.parse(localStorage.fav||"[]"));LANG=localStorage.lang||"en"}catch{}
+const SW={"Apps":"Programu","Overview":"Muhtasari","My apps":"Programu zangu","Wallet":"Pochi","Alerts":"Arifa","Support":"Msaada","Settings":"Mipangilio","Sign in":"Ingia","Create account":"Fungua akaunti","Create free account":"Fungua akaunti bure","Deploy free":"Weka bure","Buy coins":"Nunua sarafu","Pay with M-Pesa":"Lipa kwa M-Pesa","Balance":"Salio","History":"Historia","Promo code":"Msimbo wa ofa","Redeem":"Tumia","Notifications":"Arifa","Send":"Tuma","Sign out":"Toka","Welcome back":"Karibu tena","Create your account":"Fungua akaunti yako","Deploy a bot":"Weka bot","Latest notifications":"Arifa za hivi karibuni","Change password":"Badilisha nenosiri","Deploy for free":"Weka bure","Start":"Anza","Stop":"Simamisha","Restart":"Anzisha upya","Logs":"Kumbukumbu","Delete":"Futa","← All apps":"← Programu zote","Most popular":"Maarufu zaidi","Top rated":"Zilizokadiriwa juu","Cost per day":"Gharama kwa siku","Running bots":"Bot zinazofanya kazi","Days of coins left":"Siku za sarafu zilizobaki","All":"Zote","Host your bot":"Weka bot yako","pay as you go":"lipa unavyotumia","Save":"Hifadhi","Compare":"Linganisha","Share":"Shiriki","Clear":"Futa","Forgot password?":"Umesahau nenosiri?","Coins spent per day":"Sarafu zilizotumika kwa siku"};
+const L=s=>LANG=="sw"&&SW[s]||s;
+function tagLeaves(){document.querySelectorAll("button,h2,h3,b,a,label strong,span[data-x]").forEach(e=>{const x=e.textContent.trim();if(!e.children.length&&SW[x])e.dataset.t=x})}
+function heroSub(){$("sub").textContent=LANG=="sw"?`Kuweka ni bure. Lipa sarafu ${info.daily||5} tu kwa siku kwa kila bot inayofanya kazi. Sarafu 1 = KES ${info.coin_kes||5}.`:`Deploying is free. Pay only ${info.daily||5} coins a day per running bot. 1 coin = KES ${info.coin_kes||5}.`}
+function applyLang(){tagLeaves();document.querySelectorAll("[data-t]").forEach(e=>e.textContent=L(e.dataset.t));$("lang").textContent=LANG=="sw"?"EN":"SW";heroSub();drawNav();if(!$("v-lib").hidden)list()}
 const T=m=>{const t=el("div",m,$("toast"));setTimeout(()=>t.remove(),5000)};
 const NAV=[["lib","Apps"],["dash","Overview",1],["bots","My apps",1],["wallet","Wallet",1],["notes","Alerts",1],["support","Support",1],["settings","Settings",1]];
-function drawNav(){const n=$("side");n.querySelectorAll("button").forEach(b=>b.remove());NAV.filter(x=>!x[2]||U).forEach(([id,l])=>{const b=el("button",l,n);b.id="n-"+id;b.onclick=()=>location.hash="#/"+id;if(id=="notes"&&S.unread)el("span",S.unread,b).className="dot"});if(!U){el("button","Sign in",n).onclick=()=>location.hash="#/auth"}
+function drawNav(){const n=$("side");n.querySelectorAll("button").forEach(b=>b.remove());NAV.filter(x=>!x[2]||U).forEach(([id,l])=>{const b=el("button",L(l),n);b.id="n-"+id;b.onclick=()=>location.hash="#/"+id;if(id=="notes"&&S.unread)el("span",S.unread,b).className="dot"});if(!U){el("button",L("Sign in"),n).onclick=()=>location.hash="#/auth"}
 $("chip").hidden=!U;$("chip").textContent=U?`◎ ${S.coins} coins`:"";$("chip").onclick=()=>location.hash="#/wallet";$("cta").hidden=!!U}
 async function refresh(){try{const m=await api("/api/me");U=m.user;S=m;drawNav()}catch(e){}}
 const fmt=t=>new Date(t*1000).toLocaleString();
 const PRIV=["dash","deploy","bots","wallet","notes","support","settings"],LOAD={};
-function route(){clearTimeout(timer);let h=(location.hash||"#/lib").slice(2).split("?")[0]||"lib";if(PRIV.includes(h)&&!U)h="auth";if(h=="deploy"&&!sel)h="lib";
+function route(){clearTimeout(timer);let h=(location.hash||"#/lib").slice(2).split("?")[0]||"lib";if(h.startsWith("a/")){const t=all.find(x=>x.id===h.slice(2));if(t){choose(t);return}h="lib"}if(PRIV.includes(h)&&!U)h="auth";if(h=="deploy"&&!sel)h="lib";
 document.querySelectorAll(".view").forEach(v=>v.hidden=v.id!=="v-"+h);document.querySelectorAll("#side button").forEach(b=>b.className=b.id=="n-"+h?"on":"");scrollTo(0,0);LOAD[h]&&LOAD[h]()}
 // ---- library
 const sorts={pop:(a,b)=>(!!b.featured-!!a.featured)||b.sold-a.sold,top:(a,b)=>b.rating-a.rating||b.reviews-a.reviews};
 function link(p,l,u){if(typeof u==="string"&&u.startsWith("https://")){const a=el("a",l,p);a.href=u;a.target="_blank";a.rel="noopener"}}
-function chips(){const cs=[...new Set(all.map(t=>t.category).filter(Boolean))];$("cats").replaceChildren();if(cs.length<2)return;["",...cs].forEach(c=>{const b=el("button",c||"All",$("cats"));b.className="chip"+(c===cat?" on":"");b.onclick=()=>{cat=c;page=0;chips();list()}})}
-function list(){const q=$("q").value.toLowerCase(),f=all.filter(t=>t.name.toLowerCase().includes(q)&&(!cat||t.category===cat)).sort(sorts[$("sort").value]),pages=Math.max(1,Math.ceil(f.length/PER));page=Math.min(page,pages-1);$("bots").replaceChildren();
+function chips(){const cs=[...new Set(all.map(t=>t.category).filter(Boolean))];$("cats").replaceChildren();if(cs.length<2&&!FAV.size)return;["",...cs].forEach(c=>{const b=el("button",c||L("All"),$("cats"));b.className="chip"+(c===cat&&!favOnly?" on":"");b.onclick=()=>{cat=c;favOnly=false;page=0;chips();list()}});
+if(FAV.size){const f=el("button","★ Saved",$("cats"));f.className="chip"+(favOnly?" on":"");f.onclick=()=>{favOnly=!favOnly;page=0;chips();list()}}}
+function compare(){const c=$("cmp"),X=all.filter(t=>CMP.has(t.id));c.hidden=X.length<2;c.replaceChildren();if(c.hidden)return;const tb=el("table","",c);
+[["App",t=>t.name],["Category",t=>t.category||"-"],["Rating",t=>t.reviews?"★ "+t.rating+" ("+t.reviews+")":"-"],["Deployed",t=>t.sold],["You provide",t=>t.keys.join(", ")||"nothing"]].forEach(([h,f])=>{const r=el("tr","",tb);el("th",h,r);X.forEach(t=>el("td",f(t),r))});el("button","Clear",c).onclick=()=>{CMP.clear();compare();list()}}
+const saveFav=()=>{try{localStorage.fav=JSON.stringify([...FAV])}catch{}};
+function list(){const q=$("q").value.toLowerCase(),f=all.filter(t=>t.name.toLowerCase().includes(q)&&(!cat||t.category===cat)&&(!favOnly||FAV.has(t.id))).sort(sorts[$("sort").value]),pages=Math.max(1,Math.ceil(f.length/PER));page=Math.min(page,pages-1);$("bots").replaceChildren();
 f.slice(page*PER,page*PER+PER).forEach(t=>{const c=el("div","",$("bots"));c.className="bot";
 if(t.icon){const im=document.createElement("img");im.src=t.icon;im.alt="";im.loading="lazy";im.className="av";c.append(im)}else el("div",t.name.slice(0,2).toUpperCase(),c).className="av";
 el("h3",t.name,c);const b=el("div","",c);if(t.featured)el("span","★ Featured",b).className="badge";if(t.sold)el("span",t.sold+" deployed",b).className="badge";if(t.reviews)el("span","★ "+t.rating+" ("+t.reviews+")",b).className="badge";
 el("p",t.description||"No description provided.",c);const l=el("div","",c);l.className="links";link(l,"Pair Code",t.pair);link(l,"Tutorial",t.tutorial);link(l,"Repository",t.repo);link(l,"Contact developer",t.contact);
-const g=el("button",t.available?"Deploy free":"Not available yet",c);g.disabled=!t.available;g.onclick=()=>choose(t)});
+const m=el("div","",c);m.className="row";const fv=el("button",FAV.has(t.id)?"★ Saved":"☆ Save",m);fv.className="chip";fv.onclick=()=>{FAV.has(t.id)?FAV.delete(t.id):FAV.add(t.id);saveFav();chips();list()};
+const cp=el("button",CMP.has(t.id)?"✓ Compare":L("Compare"),m);cp.className="chip";cp.onclick=()=>{CMP.has(t.id)?CMP.delete(t.id):CMP.size<3&&CMP.add(t.id);compare();list()};
+const sh=el("button",L("Share"),m);sh.className="chip";sh.onclick=()=>{const u=location.origin+"/app/"+t.id;navigator.clipboard?navigator.clipboard.writeText(u).then(()=>T("Link copied"),()=>T(u)):T(u)};
+const g=el("button",t.available?L("Deploy free"):"Not available yet",c);g.disabled=!t.available;g.onclick=()=>choose(t)});
 if(!f.length)$("bots").textContent=all.length?"No app matches your search.":"No apps available yet.";
 $("pg").textContent=`${f.length} apps · Page ${page+1} of ${pages}`;$("prev").disabled=page==0;$("next").disabled=page>=pages-1}
 function choose(t){if(!U){T("Create a free account to deploy.");location.hash="#/auth";return}sel=t;$("picked").textContent=t.name;$("keys").replaceChildren();const vs=t.versions||[];$("vwrap").hidden=vs.length<2;$("ver").replaceChildren();vs.forEach((v,i)=>el("option",v,$("ver")).value=i);
@@ -91,13 +107,15 @@ LOAD.bots=async()=>{clearTimeout(timer);let L=[];try{L=await api("/api/bots")}ca
 L.forEach(b=>{const c=el("div","",box);c.className="panel";const h=el("div","",c);h.className="row";el("h3",b.name,h);el("span",b.status,h).className="pill "+b.status;el("p",b.app+" · "+fmt(b.created),c).className="hint";
 if(b.status=="paused"){const w=el("div","Paused: your wallet ran out of coins. Add coins and it resumes by itself. It will be deleted in "+Math.max(0,Math.ceil((b.delete_at*1000-Date.now())/36e5))+" hours.",c);w.className="warn"}
 if(b.status=="deploying")el("p","Deploying… this page updates by itself.",c);
-const r=el("div","",c);r.className="row";const out=el("pre","",c);const btn=(l,a)=>{el("button",l,r).onclick=()=>a==="logs"?botAct(b,"logs",out):botAct(b,a)};
+const r=el("div","",c);r.className="row";const out=el("pre","",c);const btn=(l,a)=>{el("button",L(l),r).onclick=()=>a==="logs"?botAct(b,"logs",out):botAct(b,a)};
 if(b.status=="running"){btn("Stop","stop");btn("Restart","restart");btn("Logs","logs")}else if(b.status=="paused"||b.status=="stopped"){btn("Start","start");btn("Logs","logs")}
 if(b.status!="deleted")el("button","Delete",r).onclick=()=>confirm("Delete "+b.name+"?")&&botAct(b,"delete");
 if(b.status=="running"){const rv=el("div","",c);rv.className="row";const s=el("select","",rv);[5,4,3,2,1].forEach(n=>el("option",n,s));const t=el("input","",rv);t.placeholder="Rate "+b.app;el("button","Review",rv).onclick=async()=>{try{await api("/api/review",{tid:b.tid,stars:s.value,text:t.value});T("Thanks for your review")}catch(e){T(e.message)}}}});
 if(!L.length)box.textContent="No bots yet. Pick an app from the library.";if(L.some(b=>b.status=="deploying"))timer=setTimeout(LOAD.bots,7000)};
-const WC=n=>`${n} coins = KES ${n*(info.coin_kes||5)}`;
-LOAD.wallet=async()=>{clearTimeout(timer);try{const w=await api("/api/wallet");S.coins=w.coins;drawNav();$("wc").textContent=w.coins+" coins";$("wd").textContent=w.running?`${w.running} bot(s) running, ${w.per_day} coins a day${w.days_left!=null?", about "+w.days_left+" day(s) left":""}. Charged at 00:01.`:"No bots running, so nothing is charged.";
+const bonus=n=>Math.floor(n*Math.max(0,...(info.tiers||[]).filter(t=>n>=t.min).map(t=>t.pct))/100);
+const WC=n=>`${n} coins = KES ${n*(info.coin_kes||5)}`+(bonus(n)?` + ${bonus(n)} bonus coins`:"");
+LOAD.wallet=async()=>{clearTimeout(timer);try{const w=await api("/api/wallet");S.coins=w.coins;drawNav();$("tn").textContent=(info.tiers||[]).length?"Bonus coins: "+info.tiers.map(t=>`${t.min}+ coins get +${t.pct}%`).join(", "):"";
+const dd={};w.tx.filter(x=>x.kind=="fee").forEach(x=>{const k=new Date(x.ts*1000).toLocaleDateString();dd[k]=(dd[k]||0)-x.coins});const mx=Math.max(1,...Object.values(dd));$("uc").replaceChildren();Object.entries(dd).slice(0,14).forEach(([k,v])=>{const r=el("div",k+"  "+v+" coins",$("uc"));r.className="hint";const bar=el("div","",r);bar.style.cssText=`height:8px;border-radius:4px;background:var(--go);width:${v/mx*100}%`});if(!Object.keys(dd).length)$("uc").textContent="No charges yet.";$("wc").textContent=w.coins+" coins";$("wd").textContent=w.running?`${w.running} bot(s) running, ${w.per_day} coins a day${w.days_left!=null?", about "+w.days_left+" day(s) left":""}. Charged at 00:01.`:"No bots running, so nothing is charged.";
 $("rl").textContent="Referral: friends who sign up with your username "+w.ref+" earn you bonus coins on their first purchase.";$("tx").replaceChildren();w.tx.forEach(x=>{const d=el("div",`${x.coins>0?"+":""}${x.coins} coins · ${x.note} · ${fmt(x.ts)}`,$("tx"));d.className="n"});if(!w.tx.length)$("tx").textContent="No activity yet.";
 if(w.pending.length){$("wk").textContent="Waiting for your M-Pesa payment… enter your PIN on your phone.";timer=setTimeout(LOAD.wallet,5000)}else $("wk").textContent=$("wn").value?WC(+$("wn").value):""}catch(e){T(e.message)}};
 document.querySelectorAll("[data-c]").forEach(b=>b.onclick=()=>{$("wn").value=b.dataset.c;$("wk").textContent=WC(+b.dataset.c)});$("wn").oninput=()=>$("wk").textContent=$("wn").value?WC(+$("wn").value):"";
@@ -106,7 +124,7 @@ $("pgo").onclick=async()=>{try{const r=await api("/api/wallet/promo",{code:$("pc
 LOAD.notes=async()=>{try{const n=await api("/api/notifications");$("nl").replaceChildren();n.forEach(x=>{const d=el("div","",$("nl"));d.className="n"+(x.new?" new":"");el("b",(x.kind=="admin"?"📢 ":"")+x.title,d);el("div",x.text,d);el("div",fmt(x.ts),d).className="hint"});if(!n.length)$("nl").textContent="No notifications yet.";S.unread=0;drawNav()}catch(e){T(e.message)}};
 LOAD.support=async()=>{try{const t=await api("/api/tickets");$("tk").replaceChildren();t.forEach(k=>{const c=el("div","",$("tk"));c.className="panel";el("h3",k.subject+" · "+k.status,c);k.msgs.forEach(m=>{const d=el("div",(m.from=="you"?"You: ":"Support: ")+m.text,c);d.className="n"});const i=el("input","",c);i.placeholder="Reply";el("button","Send",c).onclick=async()=>{try{await api(`/api/tickets/${k.id}/reply`,{text:i.value});LOAD.support()}catch(e){T(e.message)}}});if(!t.length)$("tk").textContent="No tickets yet."}catch(e){T(e.message)}};
 $("tgo").onclick=async()=>{try{await api("/api/tickets",{subject:$("ts").value,text:$("tt").value});$("ts").value=$("tt").value="";T("Sent. We will reply here.");LOAD.support()}catch(e){T(e.message)}};
-LOAD.settings=()=>{$("acc").textContent=`${U.username} · ${U.email} · joined ${fmt(U.created)}`};
+LOAD.settings=()=>{$("acc").textContent=`${U.username} · ${U.email} · joined ${fmt(U.created)}`;$("vst").textContent=S.mail?(S.verified?"Email verified ✓":"Email not verified yet. Check your inbox."):"";$("rv").hidden=!S.mail||!!S.verified;$("smsbox").hidden=!info.sms;$("ph").value=S.phone||"";$("sm").checked=!!S.sms};
 $("pgo2").onclick=async()=>{try{await api("/api/password",{old:$("po").value,new:$("pn").value});$("po").value=$("pn").value="";T("Password changed")}catch(e){T(e.message)}};
 $("out").onclick=async()=>{await api("/api/logout",{});U=null;S={coins:0,unread:0};drawNav();location.hash="#/lib"};
 // ---- auth
@@ -114,13 +132,22 @@ const tab=l=>{$("fl").hidden=!l;$("fr").hidden=l;$("tl").className=l?"":"ghost";
 async function authed(m){U=m.user;S=m;drawNav();T("Welcome, "+U.username);location.hash="#/dash"}
 $("lgo").onclick=async()=>{try{authed(await api("/api/login",{id:$("li").value,password:$("lp").value}))}catch(e){T(e.message)}};
 $("rgo").onclick=async()=>{try{authed(await api("/api/register",{email:$("re").value,username:$("ru").value,password:$("rp").value,ref:$("rr").value}))}catch(e){T(e.message)}};
+$("lang").onclick=()=>{LANG=LANG=="sw"?"en":"sw";try{localStorage.lang=LANG}catch{}applyLang()};
+$("fg").onclick=e=>{e.preventDefault();$("ff").hidden=false};
+$("fgo").onclick=async()=>{try{T((await api("/api/forgot",{email:$("fe").value})).message)}catch(e){T(e.message)}};
+$("rgo2").onclick=async()=>{try{await api("/api/reset",{token:(location.hash.match(/t=([\w-]+)/)||[])[1]||"",password:$("np").value});T("Password changed. Sign in with your new password.");location.hash="#/auth";tab(1)}catch(e){T(e.message)}};
+$("rv").onclick=async()=>{try{await api("/api/verify/resend",{});T("Verification email sent")}catch(e){T(e.message)}};
+$("pf").onclick=async()=>{try{await api("/api/profile",{phone:$("ph").value,sms:$("sm").checked});await refresh();T("Saved")}catch(e){T(e.message)}};
+$("ex").onclick=()=>location.href="/api/export";
+$("del").onclick=async()=>{const pw=prompt("This permanently deletes your account, your bots and any coins left. Type your password to confirm:");if(!pw)return;try{await api("/api/account/delete",{password:pw});U=null;S={coins:0,unread:0};drawNav();T("Account deleted");location.hash="#/lib"}catch(e){T(e.message)}};
 // ---- boot
 $("back").onclick=()=>location.hash="#/lib";$("prev").onclick=()=>{page--;list()};$("next").onclick=()=>{page++;list()};$("q").oninput=()=>{page=0;list()};$("sort").onchange=()=>{page=0;list()};
 $("theme").onclick=()=>{const d=document.documentElement,dark=(d.dataset.theme||(matchMedia("(prefers-color-scheme:dark)").matches?"dark":"light"))==="dark";d.dataset.theme=dark?"light":"dark";try{localStorage.theme=d.dataset.theme}catch{}};
 try{if(localStorage.theme)document.documentElement.dataset.theme=localStorage.theme}catch{}
 addEventListener("hashchange",route);
 (async()=>{const ref=(location.hash.match(/ref=([\w]+)/)||[])[1];if(ref){$("rr").value=ref;location.hash="#/auth";tab(0)}
-try{info=await api("/api/status");$("dly").textContent=info.daily;$("ckes").textContent=info.coin_kes;document.querySelectorAll(".dd").forEach(x=>x.textContent=info.daily);if(info.notice){const d=el("div",info.notice,$("banner"));d.className="banner"}if(info.paused){const d=el("div",info.reason,$("banner"));d.className="banner warn"}if(info.support){$("sup").hidden=false;$("sup").onclick=()=>open(info.support,"_blank","noopener")}}catch(e){}
-await refresh();drawNav();try{all=await api("/api/templates");chips();list()}catch(e){$("bots").textContent=e.message}route();
+const vt=(location.hash.match(/#\/verify\?t=([\w-]+)/)||[])[1];if(vt){try{await api("/api/verify",{token:vt});T("Email verified")}catch(e){T(e.message)}location.hash="#/lib"}
+try{info=await api("/api/status");document.querySelectorAll(".dd").forEach(x=>x.textContent=info.daily);if(info.notice){const d=el("div",info.notice,$("banner"));d.className="banner"}if(info.paused){const d=el("div",info.reason,$("banner"));d.className="banner warn"}if(info.support){$("sup").hidden=false;$("sup").onclick=()=>open(info.support,"_blank","noopener")}}catch(e){}
+await refresh();drawNav();try{all=await api("/api/templates");chips();list()}catch(e){$("bots").textContent=e.message}compare();route();applyLang();
 if("serviceWorker" in navigator)navigator.serviceWorker.register("/sw.js").catch(()=>{})})();
 </script>{% endblock %}
