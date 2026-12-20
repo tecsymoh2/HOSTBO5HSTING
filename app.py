@@ -19,7 +19,7 @@ app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SECURE=True, SESS
 MARTIAN = (clean("MARTIAN_BASE_URL") or "https://martianhosting.net").rstrip("/")
 if not MARTIAN.endswith("/api/v1"): MARTIAN += "/api/v1"
 TECHLAND = "https://techland-stk.vercel.app/api/v1"
-COIN_KES, DAILY, GRACE = 5, 5, 3 * 86400   # 1 coin = KES 5; 5 coins/day per running bot; 3 days before deletion
+COIN_KES, DAILY, GRACE = cfg_int("COIN_KES", 2), 5, 3 * 86400   # 2.5 coins = KES 5, so 1 coin = KES 2; 5 coins/day per running bot; 3 days before deletion
 
 # ============================== core ==============================
 class Fail(Exception):
@@ -140,6 +140,30 @@ def margin():
     except ValueError: return None
     return {"revenue": DAILY * COIN_KES, "cost": cost, "profit": DAILY * COIN_KES - cost}
 
+COUNTRIES = {"KE": ("Kenya", "254", r"[17]\d{8}"), "UG": ("Uganda", "256", r"7\d{8}"), "TZ": ("Tanzania", "255", r"[67]\d{8}")}
+def parse_phone(country, raw):
+    cc, pat = COUNTRIES[country][1], COUNTRIES[country][2]
+    p = re.sub(r"[\s\-()+]", "", str(raw))
+    p = p[len(cc):] if p.startswith(cc) else p[1:] if p.startswith("0") else p
+    if not re.fullmatch(pat, p): raise Fail(f"Enter a valid {COUNTRIES[country][0]} phone number.")
+    return cc + p
+
+def min_deploy(): return cfg_int("MIN_DEPLOY_COINS", 15)
+PAY_TEXT = ("1. Decide how many coins you want. 2.5 coins = KES 5, so 1 coin = KES 2.\n"
+            "2. Send the money in Kenya shillings (KES) to our M-Pesa Kenya or Airtel Money Kenya number below. In Uganda or Tanzania, use your mobile money app's send-money-to-Kenya (international transfer) option and check the fees first.\n"
+            "3. Take a screenshot of the payment confirmation message.\n"
+            "4. Fill in the form below: attach the screenshot, your email or username, your active WhatsApp number and a short message.\n"
+            "5. We check the payment and add your coins, usually within a few hours. You will get a notification here when it is done.")
+def payinfo():
+    return load("payinfo") or {"mpesa": "254115490569", "airtel": "254780307701", "text": PAY_TEXT, "rate_tz": "", "rate_ug": ""}
+
+def referral_reward(uid):
+    u = load("user:" + uid)
+    if u and u.get("ref_by") and not u.get("ref_paid"):
+        bonus = cfg_int("REFERRAL_COINS", 10)
+        credit(u["ref_by"], bonus, f"Referral bonus: {u['username']}", "bonus"); notify(u["ref_by"], "Referral bonus", f"{u['username']} bought coins. You earned {bonus} coins.")
+        u["ref_paid"] = True; save("user:" + uid, u)
+
 def alert(text):
     tok, chat = clean("TELEGRAM_BOT_TOKEN"), clean("TELEGRAM_CHAT_ID")
     if tok and chat:
@@ -249,13 +273,17 @@ def tx(uid, kind, n, note):
 def credit(uid, n, note, kind="credit"):
     v = db("INCRBY", "wallet:" + uid, n); tx(uid, kind, n, note); return v
 
+def mine_ann(u, n=10):
+    return [a for a in (json.loads(x) for x in db("LRANGE", "announcements", 0, n - 1) or []) if a.get("to", "all") in ("all", u.get("country", "KE"))]
+
 def unread(u):
-    items = [json.loads(x) for x in (db("LRANGE", "notes:" + u["id"], 0, 29) or []) + (db("LRANGE", "announcements", 0, 9) or [])]
+    items = [json.loads(x) for x in db("LRANGE", "notes:" + u["id"], 0, 29) or []] + mine_ann(u)
     return sum(1 for i in items if i["ts"] > u.get("seen", 0))
 
 def me_payload(u):
     return {"user": {"username": u["username"], "email": u["email"], "created": u["created"]}, "coins": coins(u["id"]), "unread": unread(u),
-            "verified": bool(u.get("verified")), "mail": mail_on(), "phone": u.get("phone", ""), "sms": bool(u.get("sms"))}
+            "verified": bool(u.get("verified")), "mail": mail_on(), "phone": u.get("phone", ""), "sms": bool(u.get("sms")),
+            "country": u.get("country", "KE"), "lang": u.get("lang", "en")}
 
 @app.post("/api/register")
 def register():
@@ -265,19 +293,23 @@ def register():
     if not re.fullmatch(r"[^@\s]{1,60}@[^@\s]+\.[^@\s]{2,}", email) or len(email) > 120: raise Fail("Enter a valid email address.")
     if not re.fullmatch(r"[A-Za-z0-9_]{3,20}", name): raise Fail("Username: 3 to 20 letters, numbers or underscores.")
     if not 8 <= len(pw) <= 100: raise Fail("Password must be 8 to 100 characters.")
+    country = str(d.get("country", "")).strip().upper()
+    if country not in COUNTRIES: raise Fail("Choose your country: Kenya, Uganda or Tanzania.")
+    phone = parse_phone(country, d.get("phone", ""))
+    lang = "sw" if country == "TZ" and d.get("lang") == "sw" else "en"
     uid = secrets.token_hex(6)
     if not db("SET", "email:" + email, uid, "NX"): raise Fail("That email is already registered.")
     if not db("SET", "uname:" + name.lower(), uid, "NX"):
         db("DEL", "email:" + email); raise Fail("That username is taken.")
     ref = db("GET", "uname:" + str(d.get("ref", "")).strip().lower()) if d.get("ref") else None
     u = {"id": uid, "username": name, "email": email, "pw": generate_password_hash(pw, method="pbkdf2:sha256"),
-         "created": now(), "seen": now(), "ref_by": ref or "", "pwv": 0,
+         "created": now(), "seen": now(), "ref_by": ref or "", "pwv": 0, "country": country, "phone": phone, "lang": lang,
          "ip": hashlib.sha256((ip() + clean("SECRET_KEY")).encode()).hexdigest()[:12]}
     save("user:" + uid, u); db("RPUSH", "users", uid)
     if mail_on():
         tok = secrets.token_urlsafe(24); db("SET", "verify:" + tok, uid, "EX", 604800)
         send_mail(email, "Verify your BOT HOST email", f"Welcome {name}! Please confirm your email:\n{site()}/#/verify?t={tok}")
-    notify(uid, "Welcome to BOT HOST", f"Your account is ready. Buy coins in Wallet, then deploy for free. Each running bot costs {DAILY} coins a day.")
+    notify(uid, "Welcome to BOT HOST", f"Your account is ready. Add at least {min_deploy()} coins in Wallet, then deploy for free. Each running bot costs {DAILY} coins a day.")
     session.clear(); session["uid"] = uid; session["pwv"] = 0; session.permanent = True
     return jsonify(me_payload(u))
 
@@ -316,7 +348,7 @@ def password():
 def notifications():
     u = me()
     items = [{**json.loads(x), "kind": "you"} for x in db("LRANGE", "notes:" + u["id"], 0, 49) or []]
-    items += [{**json.loads(x), "kind": "admin"} for x in db("LRANGE", "announcements", 0, 19) or [] if json.loads(x)["ts"] >= u["created"]]
+    items += [{**a, "kind": "admin"} for a in mine_ann(u, 20) if a["ts"] >= u["created"]]
     items.sort(key=lambda i: -i["ts"])
     out = [{**i, "new": i["ts"] > u.get("seen", 0)} for i in items[:50]]
     u["seen"] = now(); save("user:" + u["id"], u)
@@ -371,11 +403,9 @@ def reset():
 @app.post("/api/profile")
 def profile():
     u = me(); d = body()
-    phone = re.sub(r"[\s-]", "", str(d.get("phone", "")))
-    if phone:
-        if not re.fullmatch(r"(\+?254|0)[17]\d{8}", phone): raise Fail("Enter a valid phone number.")
-        phone = re.sub(r"^(\+?254|0)", "254", phone)
-    u["phone"], u["sms"] = phone, bool(d.get("sms")) and bool(phone)
+    if "phone" in d: u["phone"] = parse_phone(u.get("country", "KE"), d.get("phone", ""))
+    if "sms" in d: u["sms"] = bool(d["sms"]) and bool(u.get("phone"))
+    if d.get("lang") in ("en", "sw"): u["lang"] = d["lang"]
     save("user:" + u["id"], u)
     return jsonify(ok=True)
 
@@ -462,7 +492,7 @@ def icon(iid):
 
 def build_status():
     paused, reason = sales_state()
-    return dict(paused=paused, reason=reason, support=db("GET", "support") or "", notice=db("GET", "notice") or "", daily=DAILY, coin_kes=COIN_KES, max_bots=cfg_int("MAX_BOTS", 5), grace_days=GRACE // 86400, tiers=tiers(), mail=mail_on(), sms=sms_on())
+    return dict(paused=paused, reason=reason, support=db("GET", "support") or "", notice=db("GET", "notice") or "", daily=DAILY, coin_kes=COIN_KES, max_bots=cfg_int("MAX_BOTS", 5), grace_days=GRACE // 86400, tiers=tiers(), mail=mail_on(), sms=sms_on(), pay=payinfo(), min_deploy=min_deploy())
 
 @app.get("/api/status")
 def status(): return public_json(cached("status", 30, build_status), 15)
@@ -509,7 +539,7 @@ def deploy_bot():
     t = next((t for t in templates() if t["id"] == d.get("app") and t["available"]), None)
     name = re.sub(r"[^a-z0-9-]", "", str(d.get("botName", "")).lower())[:20]
     if not t or len(name) < 3: raise Fail("Pick an app and a name of at least 3 letters or numbers.")
-    if coins(u["id"]) < DAILY: raise Fail(f"You need at least {DAILY} coins in your wallet to deploy. Buy coins in Wallet.")
+    if coins(u["id"]) < min_deploy(): raise Fail(f"You need at least {min_deploy()} coins in your wallet to deploy. Deploying itself is free. Add coins in Wallet.")
     if len([b for b in my_bots(u["id"]) if b["status"] != "deleted"]) >= cfg_int("MAX_BOTS", 5): raise Fail("You have reached the bot limit. Delete a bot first.")
     given = d.get("config") or {}
     missing = [k for k in t["keys"] if not str(given.get(k, "")).strip()]
@@ -619,6 +649,7 @@ def wallet():
 @app.post("/api/wallet/topup")
 def topup():
     u = me(); limit("topup", 5, 600, u["id"])
+    if u.get("country", "KE") != "KE": raise Fail("M-Pesa STK push works in Kenya only. Please use the manual deposit form below.")
     d = body()
     n = whole(d.get("coins"), 10, 5000)
     phone = re.sub(r"[\s-]", "", str(d.get("phone", "")))
@@ -642,6 +673,39 @@ def promo():
         db("INCR", "promoleft:" + code); db("DEL", f"redeemed:{u['id']}:{code}"); raise Fail("This code has been used up.")
     credit(u["id"], int(n), f"Promo code {code}", "bonus"); notify(u["id"], "Promo applied", f"{n} coins were added with code {code}.")
     return jsonify(coins=int(n))
+
+@app.post("/api/deposits")
+def new_deposit():
+    u = me(); limit("deposit", 5, 3600, u["id"])
+    d = body()
+    amount, wa, shot = whole(d.get("amount"), 20, 500000), re.sub(r"[\s\-()+]", "", str(d.get("whatsapp", ""))), str(d.get("shot", ""))
+    if d.get("method") not in ("mpesa", "airtel") or not amount: raise Fail("Choose how you paid and enter the amount you sent in KES (at least 20).")
+    if not re.fullmatch(r"\d{9,15}", wa): raise Fail("Enter your active WhatsApp number with country code, for example 2567XXXXXXXX.")
+    if not re.fullmatch(r"data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]{100,700000}", shot): raise Fail("Attach a screenshot of your payment (an image under about 500 KB).")
+    if len([x for x in mload("dep:", db("LRANGE", "udeposits:" + u["id"], 0, 9) or []) if x["status"] == "pending"]) >= 3:
+        raise Fail("You already have 3 deposits waiting. Please wait for them to be confirmed.")
+    dep = {"id": secrets.token_hex(5), "uid": u["id"], "username": u["username"], "email": u["email"], "country": u.get("country", "KE"),
+           "method": d["method"], "amount": amount, "ref": clip(d.get("ref"), 40), "contact": clip(d.get("contact"), 80) or u["username"],
+           "whatsapp": wa, "message": clip(d.get("message"), 500), "status": "pending", "ts": now()}
+    save("dep:" + dep["id"], dep); db("SET", "depshot:" + dep["id"], shot, "EX", 7776000)
+    db("LPUSH", "deposits", dep["id"]); db("LTRIM", "deposits", 0, 499); db("LPUSH", "udeposits:" + u["id"], dep["id"])
+    notify(u["id"], "Deposit received", f"We received your KES {amount} deposit details. We will confirm it and add your coins soon.")
+    alert(f"Manual deposit: KES {amount} from {u['username']} ({dep['country']}). Open /admin → deposits.")
+    return jsonify(ok=True)
+
+@app.get("/api/deposits")
+def my_deposits():
+    u = me()
+    return jsonify([{k: x.get(k) for k in ("id", "method", "amount", "status", "coins", "note", "ts")} for x in mload("dep:", db("LRANGE", "udeposits:" + u["id"], 0, 9) or [])])
+
+@app.get("/admin/shot/<did>")
+def admin_shot(did):
+    if not admin_ok(): raise Fail("Sign in first.", 401)
+    m = re.fullmatch(r"data:image/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)", db("GET", "depshot:" + re.sub(r"[^\w-]", "", did)) or "")
+    if not m: raise Fail("No screenshot.", 404)
+    try: raw = base64.b64decode(m.group(2), validate=True)
+    except ValueError: raise Fail("The screenshot could not be read.", 404)
+    return Response(raw, mimetype="image/" + m.group(1), headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=3600"})
 
 @app.post("/api/webhook")
 def webhook():
@@ -751,18 +815,21 @@ def admin(action):
             k = time.strftime("%Y-%m-%d", time.gmtime(x["ts"])); daily[k] = daily.get(k, 0) + x["amount"]
         c = credits()
         return jsonify(users=db("LLEN", "users"), bots=counts, revenue=sorted(daily.items())[-14:], total=sum(daily.values()), credits=c,
-                       paused=bool(db("GET", "paused")), log=[json.loads(x) for x in db("LRANGE", "adminlog", 0, 7) or []], totp=bool(clean("ADMIN_TOTP_SECRET")), margin=margin(), mail=mail_on(), sms=sms_on())
+                       paused=bool(db("GET", "paused")), log=[json.loads(x) for x in db("LRANGE", "adminlog", 0, 7) or []], totp=bool(clean("ADMIN_TOTP_SECRET")), margin=margin(), mail=mail_on(), sms=sms_on(),
+                       deposits_pending=sum(1 for x in mload("dep:", db("LRANGE", "deposits", 0, 99) or []) if x["status"] == "pending"))
     if action == "users":
         users = mload("user:", db("LRANGE", "users", 0, 199) or [])
         wallets = db("MGET", *["wallet:" + u["id"] for u in users]) if users else []
-        return jsonify([{"id": u["id"], "username": u["username"], "email": u["email"], "created": u["created"], "banned": bool(u.get("banned")), "coins": int(w or 0)} for u, w in zip(users, wallets)])
+        return jsonify([{"id": u["id"], "username": u["username"], "email": u["email"], "created": u["created"], "banned": bool(u.get("banned")), "coins": int(w or 0), "country": u.get("country", "KE"), "phone": u.get("phone", "")} for u, w in zip(users, wallets)])
     if action == "bots": return jsonify([bot_view(b) | {"owner": b.get("owner")} for b in mload("bot:", db("LRANGE", "allbots", 0, 99) or [])])
     if action == "apps": return jsonify(admin_apps())
     if action == "tickets": return jsonify(mload("ticket:", db("LRANGE", "tickets", 0, 49) or []))
+    if action == "deposits":
+        return jsonify([{**x, "suggest": x["amount"] // COIN_KES + bonus_for(x["amount"] // COIN_KES)} for x in mload("dep:", db("LRANGE", "deposits", 0, 99) or [])])
     if action == "settings":
         return jsonify(notice=db("GET", "notice") or "", support=db("GET", "support") or "", reviews=[json.loads(x) for x in db("LRANGE", "allreviews", 0, 29) or []],
                        announcements=[json.loads(x) for x in db("LRANGE", "announcements", 0, 9) or []],
-                       tiers=tiers_text(), legal={k: legal_text(k) for k in LEGAL})
+                       pay=payinfo(), tiers=tiers_text(), legal={k: legal_text(k) for k in LEGAL})
     msg = None
     if action in ("adjust", "ban", "unban", "resetpw"):
         u = load("user:" + clip(d.get("id"), 20))
@@ -772,6 +839,7 @@ def admin(action):
             if not n: raise Fail("Enter a number of coins (negative to remove).")
             if db("INCRBY", "wallet:" + u["id"], n) < 0: db("SET", "wallet:" + u["id"], 0)
             tx(u["id"], "admin", n, clip(d.get("note")) or "Adjustment by admin"); notify(u["id"], "Wallet updated", f"An admin {'added' if n > 0 else 'removed'} {abs(n)} coins. {clip(d.get('note'))}")
+            if n > 0: resume_paused(u["id"])
         elif action in ("ban", "unban"):
             u["banned"] = action == "ban"; save("user:" + u["id"], u)
             if u["banned"]:
@@ -788,7 +856,7 @@ def admin(action):
     elif action == "announce":
         title, text = clip(d.get("title"), 80), clip(d.get("text"), 500)
         if not title or not text: raise Fail("Add a title and a message.")
-        db("LPUSH", "announcements", json.dumps({"ts": now(), "title": title, "text": text})); db("LTRIM", "announcements", 0, 49)
+        db("LPUSH", "announcements", json.dumps({"ts": now(), "title": title, "text": text, "to": d.get("to") if d.get("to") in COUNTRIES else "all"})); db("LTRIM", "announcements", 0, 49)
     elif action == "promo":
         code, n, uses = norm(d.get("code")), whole(d.get("coins"), 0, 5000), whole(d.get("uses"), 0, 10000)
         if not code or n is None or uses is None: raise Fail("Enter a code, coins and number of uses.")
@@ -859,6 +927,24 @@ def admin(action):
                 if u["id"] not in have: db("RPUSH", "users", u["id"])
         for uid, n in (data.get("wallets") or {}).items():
             if re.fullmatch(r"[0-9a-f]{12}", str(uid)) and isinstance(n, int): db("SET", "wallet:" + uid, n)
+    elif action == "dep_ok":
+        dep, n = load("dep:" + clip(d.get("id"), 20)), whole(d.get("coins"), 1, 100000)
+        if not dep or dep["status"] != "pending" or not n: raise Fail("Enter the number of coins to add. Only waiting deposits can be approved.")
+        if not db("SET", "depcr:" + dep["id"], 1, "NX"): raise Fail("This deposit was already processed.")
+        credit(dep["uid"], n, f"Manual deposit KES {dep['amount']}", "topup")
+        dep.update(status="approved", coins=n, done=now()); save("dep:" + dep["id"], dep)
+        db("LPUSH", "alltopups", json.dumps({"ts": now(), "amount": dep["amount"], "coins": n, "uid": dep["uid"]})); db("LTRIM", "alltopups", 0, 999)
+        alert_user(dep["uid"], "Deposit confirmed", f"{n} coins were added to your wallet for your KES {dep['amount']} payment.")
+        referral_reward(dep["uid"]); resume_paused(dep["uid"])
+    elif action == "dep_no":
+        dep = load("dep:" + clip(d.get("id"), 20))
+        if not dep or dep["status"] != "pending": raise Fail("Deposit not found or already processed.")
+        dep.update(status="rejected", note=clip(d.get("reason"), 200), done=now()); save("dep:" + dep["id"], dep)
+        alert_user(dep["uid"], "Deposit not confirmed", f"We could not confirm your KES {dep['amount']} deposit. {dep['note']} Contact support with your payment details.")
+    elif action == "payinfo":
+        rate = lambda v: re.sub(r"[^0-9.]", "", clip(v, 10))
+        save("payinfo", {"mpesa": re.sub(r"\D", "", clip(d.get("mpesa"), 20)), "airtel": re.sub(r"\D", "", clip(d.get("airtel"), 20)),
+                         "text": clip(d.get("text"), 2000).strip() or PAY_TEXT, "rate_tz": rate(d.get("rate_tz")), "rate_ug": rate(d.get("rate_ug"))})
     elif action == "tiers":
         out = []
         for part in str(d.get("text", "")).split(","):
@@ -894,12 +980,12 @@ def export():
 
 # ============================== pages ==============================
 LEGAL = {
- "terms": ("Terms of service", ["Deploying a bot is free. Each running bot costs 5 coins per day, charged at 00:01 Nairobi time. 1 coin = KES 5.",
+ "terms": ("Terms of service", [f"Deploying a bot is free, but you need at least {cfg_int('MIN_DEPLOY_COINS', 15)} coins in your wallet to start one. Each running bot costs 5 coins per day, charged at 00:01 Nairobi time. 2.5 coins = KES 5 (1 coin = KES {COIN_KES}).",
    "If your wallet cannot cover the charge, your bot is paused. A paused bot is deleted after 3 days unless you add coins.",
    "You are responsible for the apps you deploy and the settings you provide. Do not use bots for spam, fraud or abuse. We may suspend accounts that do.",
    "Service is provided as is. We may change prices or features with notice on this site."]),
- "privacy": ("Privacy policy", ["We store your email, username and a hashed password, your wallet history and your bots' names. We do not keep the settings or session IDs you enter when deploying; they are sent straight to the hosting platform.",
-   "Payments are handled through M-Pesa. We keep your payment amount and receipt number, not your PIN.", "Contact support from your account to ask for your data to be deleted."]),
+ "privacy": ("Privacy policy", ["We store your email, username, country, phone number and a hashed password, your wallet history and your bots' names. We do not keep the settings or session IDs you enter when deploying; they are sent straight to the hosting platform.",
+   "Payments are handled through M-Pesa, Airtel Money or manual deposits. We keep your payment amount, receipt number and, for manual deposits, the payment screenshot and WhatsApp number you send, for up to 90 days. We never see your PIN.", "Contact support from your account to ask for your data to be deleted."]),
  "refunds": ("Refund policy", ["Coins are not refundable once purchased, except when a payment was taken but the coins were not added. Contact support with your M-Pesa receipt and we will fix it.",
    "Unused coins stay in your wallet and do not expire."])}
 
