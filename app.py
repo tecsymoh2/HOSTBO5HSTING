@@ -26,7 +26,14 @@ class Fail(Exception):
     def __init__(self, msg, code=400): self.msg, self.code = msg, code
 
 @app.errorhandler(Fail)
-def on_fail(e): return jsonify(error=e.msg), e.code
+def on_fail(e):
+    if e.code == 404 and not request.path.startswith("/api/"): return render_template("404.html"), 404
+    return jsonify(error=e.msg), e.code
+
+@app.errorhandler(404)
+def not_found(e):
+    if request.path.startswith("/api/"): return jsonify(error="Not found."), 404
+    return render_template("404.html"), 404
 
 def why(e):
     url = getattr(getattr(e, "request", None), "url", "") or ""
@@ -46,6 +53,7 @@ def on_crash(e):
     from werkzeug.exceptions import HTTPException
     if isinstance(e, HTTPException): return e
     app.logger.exception(e)
+    if not request.path.startswith("/api/"): return render_template("error.html"), 500
     return jsonify(error=f"Server error: {where(e)}."), 500
 
 @app.before_request
@@ -80,7 +88,12 @@ def call(base, key, method, path, **kw):
         msg = (data.get("error") or data.get("message")) if isinstance(data, dict) else None
         raise Fail(str(msg or f"Request failed ({r.status_code})"), 502)
     return data
-def martian(method, path, **kw): return call(MARTIAN, "MARTIAN_API_KEY", method, path, **kw)
+def martian(method, path, optional=False, **kw):
+    if optional:   # logs and progress checks back off first, so billing and deploys always have room under Martian's 30 requests a minute
+        key = f"mrate:{now() // 60}"
+        if db("INCR", key) == 1: db("EXPIRE", key, 120)
+        if int(db("GET", key) or 0) > 22: raise Fail("The platform is busy. Try again in a few seconds.", 429)
+    return call(MARTIAN, "MARTIAN_API_KEY", method, path, **kw)
 
 def find(obj, *names):
     if isinstance(obj, dict):
@@ -160,7 +173,7 @@ def suggest_coins(dep):
     return n + bonus_for(n)
 
 def min_deploy(): return cfg_int("MIN_DEPLOY_COINS", 15)
-PAY_TEXT = ("1. Decide how many coins you want. The price is shown on this page in your own currency (Kenya: KES, Uganda: UGX, Tanzania: TZS).\n"
+PAY_TEXT = ("1. Decide how many coins you want. The price is shown on this page in your own currency (Uganda: UGX, Tanzania: TZS).\n"
             "2. Send the amount to our M-Pesa Kenya or Airtel Money Kenya number below. In Uganda or Tanzania, use your mobile money app's send-money-to-Kenya (international transfer) option and check the fees first.\n"
             "3. Take a screenshot of the payment confirmation message.\n"
             "4. Fill in the form below: attach the screenshot, enter the amount you sent in your currency, your email or username, your active WhatsApp number and a short message.\n"
@@ -214,7 +227,7 @@ def bot_list():
 def live_bots():
     raw = db("GET", "botlist")
     if raw: return json.loads(raw)
-    rows = {find(b, "name", "botName"): {"id": str(find(b, "id", "_id")), "status": str(find(b, "status") or "")} for b in bot_list()}
+    rows = {find(b, "name", "botName"): {"id": str(find(b, "id", "_id")), "status": str(find(b, "status") or ""), "url": str(find(b, "herokuAppUrl", "appUrl") or "")} for b in bot_list()}
     db("SET", "botlist", json.dumps(rows), "EX", 20)
     return rows
 
@@ -523,23 +536,48 @@ def sync(bots):
     try: live = live_bots()
     except (Fail, requests.RequestException): return bots
     for b in bots:
-        if b["status"] != "deploying": continue
         l = live.get(b["name"])
-        if l and l["status"] == "running":
-            b.update(status="running", mid=l["id"]); save("bot:" + b["id"], b)
-            notify(b["uid"], "Your bot is live", f"{b['name']} ({b['app']}) is now running.")
-        elif not l and now() - b["created"] > 1200:
-            b["status"] = "failed"; save("bot:" + b["id"], b)
-            notify(b["uid"], "Deployment failed", f"{b['name']} did not start. Check your settings and deploy again. It is free.")
+        if b["status"] == "deploying":
+            if l and l["status"] == "running":
+                b.update(status="running", mid=l["id"], url=l["url"] if l["url"].startswith("https://") else ""); save("bot:" + b["id"], b)
+                notify(b["uid"], "Your bot is live", f"{b['name']} ({b['app']}) is now running.")
+            elif not l and now() - b["created"] > 1200:
+                b["status"] = "failed"; save("bot:" + b["id"], b)
+                notify(b["uid"], "Deployment failed", f"{b['name']} did not start. Use Redeploy and check your settings. It is free.")
+        elif l and not b.get("url") and l["url"].startswith("https://") and b["status"] in ("running", "stopped", "paused"):
+            b["url"] = l["url"]; save("bot:" + b["id"], b)
     return bots
 
 def bot_view(b):
-    return {k: b.get(k) for k in ("id", "name", "app", "tid", "status", "created", "paused_at")} | {"delete_at": b["paused_at"] + GRACE if b.get("paused_at") and b["status"] == "paused" else None}
+    return {k: b.get(k) for k in ("id", "name", "app", "tid", "status", "created", "paused_at", "url")} | {"delete_at": b["paused_at"] + GRACE if b.get("paused_at") and b["status"] == "paused" else None}
 
 @app.get("/api/bots")
 def bots():
     u = me()
     return jsonify([bot_view(b) for b in sync(my_bots(u["id"])) if b["status"] != "deleted"])
+
+def launch(u, t, base, d, count=True):
+    given = d.get("config") or {}
+    missing = [k for k in t["keys"] if not str(given.get(k, "")).strip()]
+    if missing: raise Fail("Fill in: " + ", ".join(missing))
+    for k, starts in (t.get("prefixes") or {}).items():
+        if starts and not any(str(given[k]).strip().startswith(x) for x in starts): raise Fail(f"{k} must begin with " + " or ".join(starts))
+    repo, versions = t["repo"], t.get("versions") or []
+    try: repo = versions[int(d.get("version"))]["repo"]
+    except (TypeError, ValueError, IndexError): pass
+    node = str(d.get("nodeVersion") or t["node"])
+    if node not in ("18", "20", "22", "24", "26"): node = t["node"]
+    bname = f"{base}-{secrets.token_hex(2)}"
+    check = martian("POST", "/deploy/preflight/github", json={"repoUrl": repo, "botName": bname})
+    if isinstance(check, dict) and False in (check.get("ok"), check.get("success"), check.get("passed")): raise Fail("This app cannot be deployed right now. Try again later.")
+    config = [{"key": k, "value": v} for k, v in (t.get("fixed") or {}).items() if k not in t["keys"]] + [{"key": k, "value": str(given[k])[:4000]} for k in t["keys"]]
+    desc = str(d.get("description", ""))[:200]
+    res = martian("POST", "/deploy/github", json={"repoUrl": repo, "botName": bname, "nodeVersion": node, "config": config, **({"description": desc} if desc else {})})
+    b = {"id": secrets.token_hex(5), "uid": u["id"], "owner": u["username"], "name": bname, "app": t["name"], "tid": t["id"],
+         "status": "deploying", "created": now(), "deployment": find(res, "deploymentId", "id")}
+    save("bot:" + b["id"], b); db("LPUSH", "ubots:" + u["id"], b["id"]); db("LPUSH", "allbots", b["id"])
+    if count: db("HINCRBY", "sales", t["id"], 1)
+    return b
 
 @app.post("/api/bots")
 def deploy_bot():
@@ -552,40 +590,53 @@ def deploy_bot():
     if not t or len(name) < 3: raise Fail("Pick an app and a name of at least 3 letters or numbers.")
     if coins(u["id"]) < min_deploy(): raise Fail(f"You need at least {min_deploy()} coins in your wallet to deploy. Deploying itself is free. Add coins in Wallet.")
     if len([b for b in my_bots(u["id"]) if b["status"] != "deleted"]) >= cfg_int("MAX_BOTS", 5): raise Fail("You have reached the bot limit. Delete a bot first.")
-    given = d.get("config") or {}
-    missing = [k for k in t["keys"] if not str(given.get(k, "")).strip()]
-    if missing: raise Fail("Fill in: " + ", ".join(missing))
-    for k, starts in (t.get("prefixes") or {}).items():
-        if starts and not any(str(given[k]).strip().startswith(x) for x in starts): raise Fail(f"{k} must begin with " + " or ".join(starts))
-    repo, versions = t["repo"], t.get("versions") or []
-    try: repo = versions[int(d.get("version"))]["repo"]
-    except (TypeError, ValueError, IndexError): pass
-    node = str(d.get("nodeVersion") or t["node"])
-    if node not in ("18", "20", "22", "24", "26"): node = t["node"]
-    bname = f"{name}-{secrets.token_hex(2)}"
-    check = martian("POST", "/deploy/preflight/github", json={"repoUrl": repo, "botName": bname})
-    if isinstance(check, dict) and False in (check.get("ok"), check.get("success"), check.get("passed")): raise Fail("This app cannot be deployed right now. Try again later.")
-    config = [{"key": k, "value": v} for k, v in (t.get("fixed") or {}).items() if k not in t["keys"]] + [{"key": k, "value": str(given[k])[:4000]} for k in t["keys"]]
-    desc = str(d.get("description", ""))[:200]
-    res = martian("POST", "/deploy/github", json={"repoUrl": repo, "botName": bname, "nodeVersion": node, "config": config, **({"description": desc} if desc else {})})
-    b = {"id": secrets.token_hex(5), "uid": u["id"], "owner": u["username"], "name": bname, "app": t["name"], "tid": t["id"],
-         "status": "deploying", "created": now(), "deployment": find(res, "deploymentId", "id")}
-    save("bot:" + b["id"], b); db("LPUSH", "ubots:" + u["id"], b["id"]); db("LPUSH", "allbots", b["id"]); db("HINCRBY", "sales", t["id"], 1)
+    b = launch(u, t, name, d)
     notify(u["id"], "Deployment started", f"{b['name']} ({t['name']}) is being deployed. It usually takes a few minutes.")
     alert(f"New bot: {t['name']} by {u['username']}")
     return jsonify(id=b["id"])
+
+@app.post("/api/bots/<bid>/redeploy")
+def redeploy(bid):
+    u = me(); b = owned(u, bid); limit("redeploy", 6, 3600, u["id"])
+    if b["status"] in ("deleted", "deploying"): raise Fail("This bot cannot be redeployed right now.")
+    paused, reason = sales_state()
+    if paused: raise Fail(reason, 503)
+    if coins(u["id"]) < DAILY: raise Fail(f"Add coins to your wallet first. A running bot costs {DAILY} coins a day.")
+    t = next((t for t in templates() if t["id"] == b["tid"] and t["available"]), None)
+    if not t: raise Fail("This app is no longer available to redeploy. Contact support.")
+    nb = launch(u, t, re.sub(r"-[0-9a-f]{4}$", "", b["name"]), body(), count=False)
+    if b["status"] != "failed" and not safe(delete_bot, b): b["delete_pending"] = True
+    b.update(status="deleted", deleted_at=now(), replaced_by=nb["id"]); save("bot:" + b["id"], b)
+    notify(u["id"], "Redeploying", f"{nb['name']} is starting with your new settings. {b['name']} is being removed.")
+    return jsonify(id=nb["id"])
+
+@app.get("/api/bots/<bid>/progress")
+def bot_progress(bid):
+    u = me(); b = owned(u, bid); limit("progress", 200, 3600, u["id"])
+    sync([b])
+    out = {"status": b["status"], "progress": None, "message": "", "lines": []}
+    if b["status"] == "deploying" and b.get("deployment"):
+        try:
+            st = martian("GET", f"/deploy/status/{b['deployment']}", optional=True)
+            p = find(st, "progress")
+            out["progress"] = p if isinstance(p, (int, float)) and not isinstance(p, bool) else None
+            m = find(st, "message", "status"); out["message"] = str(m)[:200] if isinstance(m, (str, int, float)) else ""
+            logs = find(st, "logs", "logEntries", "entries", "recentLogs")
+            if isinstance(logs, list): out["lines"] = [str(x.get("message") if isinstance(x, dict) and x.get("message") else x)[:160] for x in logs[-8:]]
+        except (Fail, requests.RequestException): pass
+    return jsonify(out)
 
 @app.post("/api/bots/<bid>/<action>")
 def bot_action(bid, action):
     u = me(); b = owned(u, bid)
     if action not in ("start", "stop", "restart", "logs", "info", "delete"): raise Fail("Unknown action.", 404)
-    limit(action, 30 if action in ("logs", "info") else 10, 3600, u["id"])
+    limit(action, 400 if action in ("logs", "info") else 10, 3600, u["id"])
     if b["status"] in ("deleted", "failed", "deploying") and action != "delete": raise Fail("This bot is not ready for that.")
     if action in ("start", "restart") and coins(u["id"]) < DAILY: raise Fail(f"Add coins to your wallet first. A running bot costs {DAILY} coins a day.")
     text = ""
     if action == "info": text = f"Status: {b['status']}"
     elif action == "logs":
-        res = martian("GET", f"/bots/{bot_mid(b)}/logs?lines=100")
+        res = martian("GET", f"/bots/{bot_mid(b)}/logs?lines={whole(body().get('lines'), 20, 300) or 100}", optional=True)
         logs = find(res, "logs", "raw") or res
         text = logs if isinstance(logs, str) else json.dumps(logs, indent=1)
     elif action == "start": start_bot(b); b.update(status="running"); [b.pop(k, None) for k in ("paused_at", "warned", "stop_pending")]; text = "Started."
@@ -688,6 +739,7 @@ def promo():
 @app.post("/api/deposits")
 def new_deposit():
     u = me(); limit("deposit", 5, 3600, u["id"])
+    if u.get("country", "KE") == "KE": raise Fail("Manual deposits are for Uganda and Tanzania accounts. Kenya accounts pay with the M-Pesa prompt in Wallet.")
     d = body()
     country = u.get("country", "KE"); cur, rate = CURRENCY[country], rates()[country]
     lo = max(20, int(20 * rate))
@@ -786,8 +838,11 @@ def cron():
                 elif age >= GRACE - 86400 and not b.get("warned"):
                     b["warned"] = True; save("bot:" + b["id"], b)
                     alert_user(uid, "Last chance", f"{b['name']} will be deleted within 24 hours unless you add coins.")
-            elif st == "deleted" and t0 - b.get("deleted_at", t0) > 30 * 86400:
-                db("LREM", "allbots", 0, b["id"]); db("DEL", "bot:" + b["id"])
+            elif st == "deleted":
+                if b.get("delete_pending"):
+                    if safe(delete_bot, b): b.pop("delete_pending"); save("bot:" + b["id"], b)
+                elif t0 - b.get("deleted_at", t0) > 30 * 86400:
+                    db("LREM", "allbots", 0, b["id"]); db("DEL", "bot:" + b["id"])
         except (Fail, requests.RequestException): continue
     for uid, names in charged.items():
         n = coins(uid); per = DAILY * len(names)
