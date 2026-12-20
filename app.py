@@ -148,14 +148,25 @@ def parse_phone(country, raw):
     if not re.fullmatch(pat, p): raise Fail(f"Enter a valid {COUNTRIES[country][0]} phone number.")
     return cc + p
 
+CURRENCY = {"KE": "KES", "UG": "UGX", "TZ": "TZS"}
+def rates():
+    p = payinfo()
+    def num(v, default):
+        try: return float(v) if float(v) > 0 else default
+        except (TypeError, ValueError): return default
+    return {"KE": 1.0, "TZ": num(p.get("rate_tz"), 20.0), "UG": num(p.get("rate_ug"), 28.0)}   # local currency per 1 KES
+def suggest_coins(dep):
+    n = int(dep["amount"] / (COIN_KES * rates().get(dep.get("country", "KE"), 1.0)))
+    return n + bonus_for(n)
+
 def min_deploy(): return cfg_int("MIN_DEPLOY_COINS", 15)
-PAY_TEXT = ("1. Decide how many coins you want. 2.5 coins = KES 5, so 1 coin = KES 2.\n"
-            "2. Send the money in Kenya shillings (KES) to our M-Pesa Kenya or Airtel Money Kenya number below. In Uganda or Tanzania, use your mobile money app's send-money-to-Kenya (international transfer) option and check the fees first.\n"
+PAY_TEXT = ("1. Decide how many coins you want. The price is shown on this page in your own currency (Kenya: KES, Uganda: UGX, Tanzania: TZS).\n"
+            "2. Send the amount to our M-Pesa Kenya or Airtel Money Kenya number below. In Uganda or Tanzania, use your mobile money app's send-money-to-Kenya (international transfer) option and check the fees first.\n"
             "3. Take a screenshot of the payment confirmation message.\n"
-            "4. Fill in the form below: attach the screenshot, your email or username, your active WhatsApp number and a short message.\n"
-            "5. We check the payment and add your coins, usually within a few hours. You will get a notification here when it is done.")
+            "4. Fill in the form below: attach the screenshot, enter the amount you sent in your currency, your email or username, your active WhatsApp number and a short message.\n"
+            "5. We check the payment and add your coins, usually within a few hours. You get a notification here when it is done. Your screenshot is deleted automatically 12 hours after you send it.")
 def payinfo():
-    return load("payinfo") or {"mpesa": "254115490569", "airtel": "254780307701", "text": PAY_TEXT, "rate_tz": "", "rate_ug": ""}
+    return {"rate_tz": "", "rate_ug": "", **(load("payinfo") or {"mpesa": "254115490569", "airtel": "254780307701", "text": PAY_TEXT})}
 
 def referral_reward(uid):
     u = load("user:" + uid)
@@ -492,7 +503,7 @@ def icon(iid):
 
 def build_status():
     paused, reason = sales_state()
-    return dict(paused=paused, reason=reason, support=db("GET", "support") or "", notice=db("GET", "notice") or "", daily=DAILY, coin_kes=COIN_KES, max_bots=cfg_int("MAX_BOTS", 5), grace_days=GRACE // 86400, tiers=tiers(), mail=mail_on(), sms=sms_on(), pay=payinfo(), min_deploy=min_deploy())
+    return dict(paused=paused, reason=reason, support=db("GET", "support") or "", notice=db("GET", "notice") or "", daily=DAILY, coin_kes=COIN_KES, max_bots=cfg_int("MAX_BOTS", 5), grace_days=GRACE // 86400, tiers=tiers(), mail=mail_on(), sms=sms_on(), pay=payinfo(), min_deploy=min_deploy(), rates=rates(), currency=CURRENCY)
 
 @app.get("/api/status")
 def status(): return public_json(cached("status", 30, build_status), 15)
@@ -678,25 +689,27 @@ def promo():
 def new_deposit():
     u = me(); limit("deposit", 5, 3600, u["id"])
     d = body()
-    amount, wa, shot = whole(d.get("amount"), 20, 500000), re.sub(r"[\s\-()+]", "", str(d.get("whatsapp", ""))), str(d.get("shot", ""))
-    if d.get("method") not in ("mpesa", "airtel") or not amount: raise Fail("Choose how you paid and enter the amount you sent in KES (at least 20).")
+    country = u.get("country", "KE"); cur, rate = CURRENCY[country], rates()[country]
+    lo = max(20, int(20 * rate))
+    amount, wa, shot = whole(d.get("amount"), lo, int(500000 * rate)), re.sub(r"[\s\-()+]", "", str(d.get("whatsapp", ""))), str(d.get("shot", ""))
+    if d.get("method") not in ("mpesa", "airtel") or not amount: raise Fail(f"Choose how you paid and enter the amount you sent in {cur} (at least {lo}).")
     if not re.fullmatch(r"\d{9,15}", wa): raise Fail("Enter your active WhatsApp number with country code, for example 2567XXXXXXXX.")
     if not re.fullmatch(r"data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]{100,700000}", shot): raise Fail("Attach a screenshot of your payment (an image under about 500 KB).")
     if len([x for x in mload("dep:", db("LRANGE", "udeposits:" + u["id"], 0, 9) or []) if x["status"] == "pending"]) >= 3:
         raise Fail("You already have 3 deposits waiting. Please wait for them to be confirmed.")
-    dep = {"id": secrets.token_hex(5), "uid": u["id"], "username": u["username"], "email": u["email"], "country": u.get("country", "KE"),
+    dep = {"id": secrets.token_hex(5), "uid": u["id"], "username": u["username"], "email": u["email"], "country": country, "currency": cur, "shot_until": now() + 43200,
            "method": d["method"], "amount": amount, "ref": clip(d.get("ref"), 40), "contact": clip(d.get("contact"), 80) or u["username"],
            "whatsapp": wa, "message": clip(d.get("message"), 500), "status": "pending", "ts": now()}
-    save("dep:" + dep["id"], dep); db("SET", "depshot:" + dep["id"], shot, "EX", 7776000)
+    save("dep:" + dep["id"], dep); db("SET", "depshot:" + dep["id"], shot, "EX", 43200)   # screenshots are deleted after 12 hours
     db("LPUSH", "deposits", dep["id"]); db("LTRIM", "deposits", 0, 499); db("LPUSH", "udeposits:" + u["id"], dep["id"])
-    notify(u["id"], "Deposit received", f"We received your KES {amount} deposit details. We will confirm it and add your coins soon.")
-    alert(f"Manual deposit: KES {amount} from {u['username']} ({dep['country']}). Open /admin → deposits.")
+    notify(u["id"], "Deposit received", f"We received your {cur} {amount} deposit details. We will confirm it and add your coins soon.")
+    alert(f"Manual deposit: {cur} {amount} from {u['username']} ({dep['country']}). Open /admin → deposits.")
     return jsonify(ok=True)
 
 @app.get("/api/deposits")
 def my_deposits():
     u = me()
-    return jsonify([{k: x.get(k) for k in ("id", "method", "amount", "status", "coins", "note", "ts")} for x in mload("dep:", db("LRANGE", "udeposits:" + u["id"], 0, 9) or [])])
+    return jsonify([{k: x.get(k) for k in ("id", "method", "amount", "currency", "status", "coins", "note", "ts")} for x in mload("dep:", db("LRANGE", "udeposits:" + u["id"], 0, 9) or [])])
 
 @app.get("/admin/shot/<did>")
 def admin_shot(did):
@@ -825,7 +838,7 @@ def admin(action):
     if action == "apps": return jsonify(admin_apps())
     if action == "tickets": return jsonify(mload("ticket:", db("LRANGE", "tickets", 0, 49) or []))
     if action == "deposits":
-        return jsonify([{**x, "suggest": x["amount"] // COIN_KES + bonus_for(x["amount"] // COIN_KES)} for x in mload("dep:", db("LRANGE", "deposits", 0, 99) or [])])
+        return jsonify([{**x, "currency": x.get("currency", "KES"), "suggest": suggest_coins(x)} for x in mload("dep:", db("LRANGE", "deposits", 0, 99) or [])])
     if action == "settings":
         return jsonify(notice=db("GET", "notice") or "", support=db("GET", "support") or "", reviews=[json.loads(x) for x in db("LRANGE", "allreviews", 0, 29) or []],
                        announcements=[json.loads(x) for x in db("LRANGE", "announcements", 0, 9) or []],
@@ -931,16 +944,17 @@ def admin(action):
         dep, n = load("dep:" + clip(d.get("id"), 20)), whole(d.get("coins"), 1, 100000)
         if not dep or dep["status"] != "pending" or not n: raise Fail("Enter the number of coins to add. Only waiting deposits can be approved.")
         if not db("SET", "depcr:" + dep["id"], 1, "NX"): raise Fail("This deposit was already processed.")
-        credit(dep["uid"], n, f"Manual deposit KES {dep['amount']}", "topup")
+        cur = dep.get("currency", "KES")
+        credit(dep["uid"], n, f"Manual deposit {cur} {dep['amount']}", "topup")
         dep.update(status="approved", coins=n, done=now()); save("dep:" + dep["id"], dep)
-        db("LPUSH", "alltopups", json.dumps({"ts": now(), "amount": dep["amount"], "coins": n, "uid": dep["uid"]})); db("LTRIM", "alltopups", 0, 999)
-        alert_user(dep["uid"], "Deposit confirmed", f"{n} coins were added to your wallet for your KES {dep['amount']} payment.")
+        db("LPUSH", "alltopups", json.dumps({"ts": now(), "amount": int(dep["amount"] / rates().get(dep.get("country", "KE"), 1.0)), "coins": n, "uid": dep["uid"]})); db("LTRIM", "alltopups", 0, 999)
+        alert_user(dep["uid"], "Deposit confirmed", f"{n} coins were added to your wallet for your {cur} {dep['amount']} payment.")
         referral_reward(dep["uid"]); resume_paused(dep["uid"])
     elif action == "dep_no":
         dep = load("dep:" + clip(d.get("id"), 20))
         if not dep or dep["status"] != "pending": raise Fail("Deposit not found or already processed.")
         dep.update(status="rejected", note=clip(d.get("reason"), 200), done=now()); save("dep:" + dep["id"], dep)
-        alert_user(dep["uid"], "Deposit not confirmed", f"We could not confirm your KES {dep['amount']} deposit. {dep['note']} Contact support with your payment details.")
+        alert_user(dep["uid"], "Deposit not confirmed", f"We could not confirm your {dep.get('currency', 'KES')} {dep['amount']} deposit. {dep['note']} Contact support with your payment details.")
     elif action == "payinfo":
         rate = lambda v: re.sub(r"[^0-9.]", "", clip(v, 10))
         save("payinfo", {"mpesa": re.sub(r"\D", "", clip(d.get("mpesa"), 20)), "airtel": re.sub(r"\D", "", clip(d.get("airtel"), 20)),
@@ -980,12 +994,12 @@ def export():
 
 # ============================== pages ==============================
 LEGAL = {
- "terms": ("Terms of service", [f"Deploying a bot is free, but you need at least {cfg_int('MIN_DEPLOY_COINS', 15)} coins in your wallet to start one. Each running bot costs 5 coins per day, charged at 00:01 Nairobi time. 2.5 coins = KES 5 (1 coin = KES {COIN_KES}).",
+ "terms": ("Terms of service", [f"Deploying a bot is free, but you need at least {cfg_int('MIN_DEPLOY_COINS', 15)} coins in your wallet to start one. Each running bot costs 5 coins per day, charged at 00:01 Nairobi time. 2.5 coins = KES 5 (1 coin = KES {COIN_KES}). In Uganda and Tanzania prices are shown in UGX and TZS at the rate we set.",
    "If your wallet cannot cover the charge, your bot is paused. A paused bot is deleted after 3 days unless you add coins.",
    "You are responsible for the apps you deploy and the settings you provide. Do not use bots for spam, fraud or abuse. We may suspend accounts that do.",
    "Service is provided as is. We may change prices or features with notice on this site."]),
  "privacy": ("Privacy policy", ["We store your email, username, country, phone number and a hashed password, your wallet history and your bots' names. We do not keep the settings or session IDs you enter when deploying; they are sent straight to the hosting platform.",
-   "Payments are handled through M-Pesa, Airtel Money or manual deposits. We keep your payment amount, receipt number and, for manual deposits, the payment screenshot and WhatsApp number you send, for up to 90 days. We never see your PIN.", "Contact support from your account to ask for your data to be deleted."]),
+   "Payments are handled through M-Pesa, Airtel Money or manual deposits. We keep your payment amount, receipt number and, for manual deposits, the WhatsApp number you send and the payment screenshot, which is deleted automatically 12 hours after you send it. We never see your PIN.", "Contact support from your account to ask for your data to be deleted."]),
  "refunds": ("Refund policy", ["Coins are not refundable once purchased, except when a payment was taken but the coins were not added. Contact support with your M-Pesa receipt and we will fix it.",
    "Unused coins stay in your wallet and do not expire."])}
 
