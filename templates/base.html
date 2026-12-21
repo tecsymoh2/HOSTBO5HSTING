@@ -1,4 +1,4 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BOT HOST</title><link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#10271d">
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BOT HOST</title><meta name="description" content="Host your WhatsApp bot online. Deploying is free, pay only for the days it runs. Kenya, Uganda and Tanzania."><meta property="og:type" content="website"><meta property="og:title" content="BOT HOST: deploy your bot in minutes"><meta property="og:description" content="Free to deploy, pay as you go with M-Pesa or manual payment."><meta property="og:image" content="/icon.svg"><link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#10271d">
 <style>
 :root{color-scheme:light dark;--bg:#eef2f7;--card:#fff;--ink:#101a33;--line:#c7d0e0;--go:#1f4fd8}
 @media(prefers-color-scheme:dark){:root{--bg:#0e1526;--card:#17213a;--ink:#e8edf8;--line:#33415f;--go:#4d7cff}}
@@ -10,7 +10,7 @@ pre{white-space:pre-wrap;word-break:break-word;max-height:320px;overflow:auto}
 </style>{% block style %}{% endblock %}</head><body>
 <script>
 const $=id=>document.getElementById(id);
-async function api(url,data){const r=await fetch(url,data===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});const j=await r.json().catch(()=>({}));if(!r.ok)throw Error(j.error||`Request failed (status ${r.status})`);return j}
+async function api(url,data){try{const sig=AbortSignal.timeout?AbortSignal.timeout(30000):undefined;const r=await fetch(url,data===undefined?{signal:sig}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data),signal:sig});const j=await r.json().catch(()=>({}));if(!r.ok)throw Error(j.error||`Request failed (status ${r.status})`);return j}catch(e){if(e.name=="TimeoutError"||e.name=="AbortError")throw Error("The network is slow. Please try again.");if(e instanceof TypeError)throw Error("Cannot reach the server. Check your internet and try again.");throw e}}
 function el(tag,text,parent){const e=document.createElement(tag);e.textContent=text||"";if(parent)parent.append(e);return e}
 </script>
 {% block main %}{% endblock %}</body></html>
