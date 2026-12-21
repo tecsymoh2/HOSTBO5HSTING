@@ -4,7 +4,7 @@ from datetime import timedelta
 import requests
 from werkzeug.security import generate_password_hash, check_password_hash
 from catalog_seed import APPS
-from flask import Flask, request, jsonify, render_template, session, Response
+from flask import Flask, request, jsonify, render_template, session, Response, redirect
 
 E = os.environ.get
 def clean(name): return (E(name) or "").strip().strip("\"'")
@@ -59,6 +59,15 @@ def on_crash(e):
 @app.before_request
 def json_only():
     if request.method in ("POST", "DELETE") and not request.is_json: raise Fail("JSON requests only.", 415)
+
+@app.after_request
+def secure(resp):
+    h = resp.headers
+    h.setdefault("X-Content-Type-Options", "nosniff"); h.setdefault("X-Frame-Options", "DENY")
+    h.setdefault("Referrer-Policy", "strict-origin-when-cross-origin"); h.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    h.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    h.setdefault("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+    return resp
 
 def db(*cmd):
     url, tok = clean("UPSTASH_REDIS_REST_URL") or clean("KV_REST_API_URL"), clean("UPSTASH_REDIS_REST_TOKEN") or clean("KV_REST_API_TOKEN")
@@ -147,7 +156,9 @@ def tiers():
     raw = db("GET", "tiers")
     return json.loads(raw) if raw else [{"min": 100, "pct": 10}, {"min": 200, "pct": 15}, {"min": 500, "pct": 20}]
 def tiers_text(): return ",".join(f"{t['min']}:{t['pct']}" for t in tiers())
-def bonus_for(n): return n * max([t["pct"] for t in tiers() if n >= t["min"]] or [0]) // 100
+def bonus_for(n, u=None):
+    extra = ((u or {}).get("reseller") or {}).get("bonus", 0)
+    return n * (max([t["pct"] for t in tiers() if n >= t["min"]] or [0]) + extra) // 100
 def margin():
     try: cost = float(clean("MARTIAN_CREDIT_KES")) * DAILY
     except ValueError: return None
@@ -170,7 +181,7 @@ def rates():
     return {"KE": 1.0, "TZ": num(p.get("rate_tz"), 20.0), "UG": num(p.get("rate_ug"), 28.0)}   # local currency per 1 KES
 def suggest_coins(dep):
     n = int(dep["amount"] / (COIN_KES * rates().get(dep.get("country", "KE"), 1.0)))
-    return n + bonus_for(n)
+    return n + bonus_for(n, load("user:" + dep["uid"]))
 
 def min_deploy(): return cfg_int("MIN_DEPLOY_COINS", 15)
 PAY_TEXT = ("1. Decide how many coins you want. The price is shown on this page in your own currency (Uganda: UGX, Tanzania: TZS).\n"
@@ -187,6 +198,40 @@ def referral_reward(uid):
         bonus = cfg_int("REFERRAL_COINS", 10)
         credit(u["ref_by"], bonus, f"Referral bonus: {u['username']}", "bonus"); notify(u["ref_by"], "Referral bonus", f"{u['username']} bought coins. You earned {bonus} coins.")
         u["ref_paid"] = True; save("user:" + uid, u)
+
+def today(): return time.strftime("%Y-%m-%d", time.gmtime(now() + 3 * 3600))   # Nairobi date
+
+COMMON_PW = {"password", "12345678", "123456789", "1234567890", "qwertyuiop", "11111111", "00000000", "password1", "password123", "iloveyou", "abc12345", "qwerty123", "admin123", "welcome1", "kenya123", "uganda123", "tanzania1", "bothost123"}
+def weak_pw(pw, *who):
+    low = pw.lower()
+    return low in COMMON_PW or len(set(pw)) < 4 or any(low == str(w).lower().split("@")[0] for w in who)
+
+def make_receipt(uid, coins_total, bonus, amount, currency, method, ref):
+    u = load("user:" + uid) or {}
+    rid = secrets.token_hex(6)
+    save("rcpt:" + rid, {"id": rid, "uid": uid, "user": u.get("username", ""), "email": u.get("email", ""), "coins": coins_total, "bonus": bonus,
+                         "amount": amount, "currency": currency, "method": method, "ref": str(ref or ""), "ts": now()})
+    return rid
+
+def after_credit(uid, coins_total):
+    u = load("user:" + uid)
+    if not u: return
+    if not u.get("paid_once"):
+        u["paid_once"] = True; save("user:" + uid, u); db("HINCRBY", "paid:" + today(), u.get("country", "KE"), 1)
+    ref = u.get("ref_by")
+    r = load("user:" + ref) if ref else None
+    pct = ((r or {}).get("reseller") or {}).get("commission", 0)
+    if r and pct and coins_total * pct // 100 > 0:
+        c = coins_total * pct // 100
+        credit(ref, c, f"Commission: {u['username']}", "bonus"); db("INCRBY", "commission:" + ref, c)
+        notify(ref, "Commission earned", f"{u['username']} bought coins. You earned {c} coins.")
+    referral_reward(uid); resume_paused(uid)
+
+def remind_deposits():
+    if not db("SET", "remind:lock", 1, "NX", "EX", 21600): return 0
+    old = [x for x in mload("dep:", db("LRANGE", "deposits", 0, 99) or []) if x["status"] == "pending" and now() - x["ts"] > 21600]
+    if old: alert(f"{len(old)} deposit(s) have waited more than 6 hours. Screenshots are deleted after 12 hours. Open /admin, then deposits.")
+    return len(old)
 
 def alert(text):
     tok, chat = clean("TELEGRAM_BOT_TOKEN"), clean("TELEGRAM_CHAT_ID")
@@ -205,6 +250,7 @@ def totp_ok(secret, code):
 
 @app.get("/api/health")
 def health():
+    if not admin_ok(): return jsonify(ok=True)
     out = {v: bool(clean(v)) for v in ("MARTIAN_API_KEY", "TECHLAND_KEY", "ADMIN_USERNAME", "ADMIN_PASSWORD", "SECRET_KEY", "CRON_SECRET")}
     for name, check in (("redis", lambda: db("PING")), ("martian", lambda: martian("GET", "/account"))):
         try: check(); out[name] = "ok"
@@ -292,10 +338,10 @@ def me(required=True):
     return u
 
 def coins(uid): return int(db("GET", "wallet:" + uid) or 0)
-def tx(uid, kind, n, note):
-    db("LPUSH", "tx:" + uid, json.dumps({"ts": now(), "kind": kind, "coins": n, "note": note})); db("LTRIM", "tx:" + uid, 0, 99)
-def credit(uid, n, note, kind="credit"):
-    v = db("INCRBY", "wallet:" + uid, n); tx(uid, kind, n, note); return v
+def tx(uid, kind, n, note, rid=None):
+    db("LPUSH", "tx:" + uid, json.dumps({"ts": now(), "kind": kind, "coins": n, "note": note, **({"rid": rid} if rid else {})})); db("LTRIM", "tx:" + uid, 0, 99)
+def credit(uid, n, note, kind="credit", rid=None):
+    v = db("INCRBY", "wallet:" + uid, n); tx(uid, kind, n, note, rid); return v
 
 def mine_ann(u, n=10):
     return [a for a in (json.loads(x) for x in db("LRANGE", "announcements", 0, n - 1) or []) if a.get("to", "all") in ("all", u.get("country", "KE"))]
@@ -307,16 +353,18 @@ def unread(u):
 def me_payload(u):
     return {"user": {"username": u["username"], "email": u["email"], "created": u["created"]}, "coins": coins(u["id"]), "unread": unread(u),
             "verified": bool(u.get("verified")), "mail": mail_on(), "phone": u.get("phone", ""), "sms": bool(u.get("sms")),
-            "country": u.get("country", "KE"), "lang": u.get("lang", "en")}
+            "country": u.get("country", "KE"), "lang": u.get("lang", "en"), "reseller": u.get("reseller")}
 
 @app.post("/api/register")
 def register():
-    limit("register", 5, 3600)
+    limit("register", 30, 3600)
     d = body()
     email, name, pw = str(d.get("email", "")).strip().lower(), str(d.get("username", "")).strip(), str(d.get("password", ""))
     if not re.fullmatch(r"[^@\s]{1,60}@[^@\s]+\.[^@\s]{2,}", email) or len(email) > 120: raise Fail("Enter a valid email address.")
     if not re.fullmatch(r"[A-Za-z0-9_]{3,20}", name): raise Fail("Username: 3 to 20 letters, numbers or underscores.")
     if not 8 <= len(pw) <= 100: raise Fail("Password must be 8 to 100 characters.")
+    if weak_pw(pw, name, email): raise Fail("That password is too easy to guess. Choose a stronger one.")
+    if not d.get("accept"): raise Fail("Please accept the Terms and the Privacy policy.")
     country = str(d.get("country", "")).strip().upper()
     if country not in COUNTRIES: raise Fail("Choose your country: Kenya, Uganda or Tanzania.")
     phone = parse_phone(country, d.get("phone", ""))
@@ -326,10 +374,11 @@ def register():
     if not db("SET", "uname:" + name.lower(), uid, "NX"):
         db("DEL", "email:" + email); raise Fail("That username is taken.")
     ref = db("GET", "uname:" + str(d.get("ref", "")).strip().lower()) if d.get("ref") else None
+    if ref: db("INCR", "refcount:" + ref)
     u = {"id": uid, "username": name, "email": email, "pw": generate_password_hash(pw, method="pbkdf2:sha256"),
          "created": now(), "seen": now(), "ref_by": ref or "", "pwv": 0, "country": country, "phone": phone, "lang": lang,
          "ip": hashlib.sha256((ip() + clean("SECRET_KEY")).encode()).hexdigest()[:12]}
-    save("user:" + uid, u); db("RPUSH", "users", uid)
+    save("user:" + uid, u); db("RPUSH", "users", uid); db("HINCRBY", "signups:" + today(), country, 1)
     if mail_on():
         tok = secrets.token_urlsafe(24); db("SET", "verify:" + tok, uid, "EX", 604800)
         send_mail(email, "Verify your BOT HOST email", f"Welcome {name}! Please confirm your email:\n{site()}/#/verify?t={tok}")
@@ -339,9 +388,10 @@ def register():
 
 @app.post("/api/login")
 def login():
-    limit("login", 10, 900)
+    limit("login", 60, 900)   # generous: many people share one mobile-network address
     d = body()
-    ident = str(d.get("id", "")).strip().lower()
+    ident = str(d.get("id", "")).strip().lower()[:120]
+    limit("loginid", 8, 900, ident)
     uid = db("GET", ("email:" if "@" in ident else "uname:") + ident)
     u = load("user:" + uid) if uid else None
     if not u or not check_password_hash(u["pw"], str(d.get("password", ""))): raise Fail("Wrong email, username or password.", 401)
@@ -364,6 +414,7 @@ def password():
     d = body()
     if not check_password_hash(u["pw"], str(d.get("old", ""))): raise Fail("Your current password is wrong.")
     if not 8 <= len(str(d.get("new", ""))) <= 100: raise Fail("New password must be 8 to 100 characters.")
+    if weak_pw(str(d["new"]), u["username"], u["email"]): raise Fail("That password is too easy to guess. Choose a stronger one.")
     u["pw"] = generate_password_hash(str(d["new"]), method="pbkdf2:sha256"); u["pwv"] = u.get("pwv", 0) + 1
     save("user:" + u["id"], u); session["pwv"] = u["pwv"]
     return jsonify(ok=True)
@@ -402,7 +453,7 @@ def verify_resend():
 
 @app.post("/api/forgot")
 def forgot():
-    limit("forgot", 5, 3600)
+    limit("forgot", 20, 3600)
     email = str(body().get("email", "")).strip().lower()
     uid = db("GET", "email:" + email) if email else None
     if uid and mail_on():
@@ -419,6 +470,7 @@ def reset():
     u = load("user:" + uid) if uid else None
     pw = str(d.get("password", ""))
     if not u: raise Fail("This reset link is invalid or has expired.")
+    if weak_pw(pw, u["username"], u["email"]): raise Fail("That password is too easy to guess. Choose a stronger one.")
     if not 8 <= len(pw) <= 100: raise Fail("Password must be 8 to 100 characters.")
     u.update(pw=generate_password_hash(pw, method="pbkdf2:sha256"), pwv=u.get("pwv", 0) + 1, verified=True)
     save("user:" + uid, u); db("DEL", "reset:" + tok)
@@ -680,16 +732,11 @@ def advance_topup(tid):
         uid = t["uid"]
         if pay["status"] == "SUCCESS" and int(pay["amount"]) >= t["amount"]:
             if db("SET", "credited:" + tid, 1, "NX"):
-                credit(uid, t["coins"] + t.get("bonus", 0), f"Bought {t['coins']} coins" + (f" +{t['bonus']} bonus" if t.get("bonus") else "") + f", KES {t['amount']} ({pay.get('receipt') or 'M-Pesa'})", "topup")
+                credit(uid, t["coins"] + t.get("bonus", 0), f"Bought {t['coins']} coins" + (f" +{t['bonus']} bonus" if t.get("bonus") else "") + f", KES {t['amount']} ({pay.get('receipt') or 'M-Pesa'})", "topup", rid=make_receipt(uid, t["coins"] + t.get("bonus", 0), t.get("bonus", 0), t["amount"], "KES", "M-Pesa", pay.get("receipt")))
                 db("LPUSH", "alltopups", json.dumps({"ts": now(), "amount": t["amount"], "coins": t["coins"], "uid": uid})); db("LTRIM", "alltopups", 0, 999)
             t.update(status="done", receipt=pay.get("receipt")); save("topup:" + tid, t)
             notify(uid, "Coins added", f"{t['coins'] + t.get('bonus', 0)} coins were added to your wallet (KES {t['amount']}).")
-            u = load("user:" + uid)
-            if u.get("ref_by") and not u.get("ref_paid"):
-                bonus = cfg_int("REFERRAL_COINS", 10)
-                credit(u["ref_by"], bonus, f"Referral bonus: {u['username']}", "bonus"); notify(u["ref_by"], "Referral bonus", f"{u['username']} bought coins. You earned {bonus} coins.")
-                u["ref_paid"] = True; save("user:" + uid, u)
-            resume_paused(uid)
+            u = load("user:" + uid); after_credit(uid, t["coins"] + t.get("bonus", 0))
             alert(f"Top-up KES {t['amount']} by {u['username']}")
         else:
             t["status"] = "failed"; save("topup:" + tid, t)
@@ -698,7 +745,7 @@ def advance_topup(tid):
 
 @app.get("/api/wallet")
 def wallet():
-    u = me(); uid = u["id"]
+    u = me(); uid = u["id"]; remind_deposits()
     pend = []
     for t in mload("topup:", db("LRANGE", "utopups:" + uid, 0, 4) or []):
         if t["status"] == "pending":
@@ -706,7 +753,8 @@ def wallet():
         if t["status"] == "pending": pend.append(t["coins"])
     n = coins(uid); running = len([b for b in my_bots(uid) if b["status"] in ("running", "deploying")])
     return jsonify(coins=n, pending=pend, running=running, per_day=running * DAILY, days_left=(n // (running * DAILY)) if running else None,
-                   tx=[json.loads(x) for x in db("LRANGE", "tx:" + uid, 0, 39) or []], ref=u["username"])
+                   tx=[json.loads(x) for x in db("LRANGE", "tx:" + uid, 0, 39) or []], ref=u["username"],
+                   refs=int(db("GET", "refcount:" + uid) or 0), earned=int(db("GET", "commission:" + uid) or 0), reseller=u.get("reseller"))
 
 @app.post("/api/wallet/topup")
 def topup():
@@ -720,7 +768,7 @@ def topup():
     tid = secrets.token_urlsafe(10)
     res = call(TECHLAND, "TECHLAND_KEY", "POST", "/payments", headers={"Idempotency-Key": "T" + tid},
                json={"phone": phone, "amount": n * COIN_KES, "reference": "BOTHOST", "external_ref": "T" + tid})
-    save("topup:" + tid, {"id": tid, "uid": u["id"], "coins": n, "bonus": bonus_for(n), "amount": n * COIN_KES, "payment": res["id"], "status": "pending", "ts": now()})
+    save("topup:" + tid, {"id": tid, "uid": u["id"], "coins": n, "bonus": bonus_for(n, u), "amount": n * COIN_KES, "payment": res["id"], "status": "pending", "ts": now()})
     db("LPUSH", "utopups:" + u["id"], tid)
     return jsonify(ok=True, amount=n * COIN_KES)
 
@@ -749,13 +797,20 @@ def new_deposit():
     if not re.fullmatch(r"data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=]{100,700000}", shot): raise Fail("Attach a screenshot of your payment (an image under about 500 KB).")
     if len([x for x in mload("dep:", db("LRANGE", "udeposits:" + u["id"], 0, 9) or []) if x["status"] == "pending"]) >= 3:
         raise Fail("You already have 3 deposits waiting. Please wait for them to be confirmed.")
+    ref = norm(d.get("ref"))
+    if len(ref) < 6: raise Fail("Enter the transaction code from your payment message.")
+    sh = hashlib.sha256(shot.encode()).hexdigest()[:24]
+    if not db("SET", "usedref:" + ref, 1, "NX", "EX", 7776000): raise Fail("This transaction code was already submitted. If this is a mistake, contact support.")
+    if not db("SET", "usedshot:" + sh, 1, "NX", "EX", 2592000):
+        db("DEL", "usedref:" + ref); raise Fail("This screenshot was already used for another deposit.")
     dep = {"id": secrets.token_hex(5), "uid": u["id"], "username": u["username"], "email": u["email"], "country": country, "currency": cur, "shot_until": now() + 43200,
-           "method": d["method"], "amount": amount, "ref": clip(d.get("ref"), 40), "contact": clip(d.get("contact"), 80) or u["username"],
+           "method": d["method"], "amount": amount, "ref": ref, "refkey": ref, "shotkey": sh, "contact": clip(d.get("contact"), 80) or u["username"],
            "whatsapp": wa, "message": clip(d.get("message"), 500), "status": "pending", "ts": now()}
     save("dep:" + dep["id"], dep); db("SET", "depshot:" + dep["id"], shot, "EX", 43200)   # screenshots are deleted after 12 hours
     db("LPUSH", "deposits", dep["id"]); db("LTRIM", "deposits", 0, 499); db("LPUSH", "udeposits:" + u["id"], dep["id"])
     notify(u["id"], "Deposit received", f"We received your {cur} {amount} deposit details. We will confirm it and add your coins soon.")
     alert(f"Manual deposit: {cur} {amount} from {u['username']} ({dep['country']}). Open /admin → deposits.")
+    remind_deposits()
     return jsonify(ok=True)
 
 @app.get("/api/deposits")
@@ -808,10 +863,18 @@ def ticket_reply(tid):
     return jsonify(ok=True)
 
 # ============================== daily billing ==============================
-@app.get("/api/cron")
-def cron():
+def cron_auth():
     secret = clean("CRON_SECRET")
     if not secret or not hmac.compare_digest(request.headers.get("Authorization", ""), "Bearer " + secret): raise Fail("Not allowed.", 401)
+
+@app.get("/api/cron/remind")
+def cron_remind():
+    cron_auth(); db("DEL", "remind:lock")
+    return jsonify(waiting=remind_deposits())
+
+@app.get("/api/cron")
+def cron():
+    cron_auth()
     t0 = now(); day = time.strftime("%Y-%m-%d", time.gmtime(t0 + 3 * 3600))   # Nairobi date
     bots = mload("bot:", db("LRANGE", "allbots", 0, -1) or [])
     stat, charged = {"charged": 0, "paused": 0, "deleted": 0}, {}
@@ -824,7 +887,7 @@ def cron():
                     tx(uid, "fee", -DAILY, f"Daily maintenance: {b['name']}"); charged.setdefault(uid, []).append(b["name"]); stat["charged"] += DAILY
                 else:
                     db("INCRBY", "wallet:" + uid, DAILY)
-                    b.update(status="paused", paused_at=t0); b.pop("warned", None)
+                    b.update(status="paused", paused_at=t0); b.pop("warned", None); db("HINCRBY", "churn:" + day, "paused", 1)
                     if not safe(stop_bot, b): b["stop_pending"] = True
                     save("bot:" + b["id"], b); stat["paused"] += 1
                     alert_user(uid, "Bot paused: out of coins", f"{b['name']} was paused because your wallet is empty. Add coins within {GRACE // 86400} days or it will be deleted.")
@@ -833,7 +896,7 @@ def cron():
                 if b.get("stop_pending") and safe(stop_bot, b): b.pop("stop_pending"); save("bot:" + b["id"], b)
                 if age >= GRACE:
                     if safe(delete_bot, b):
-                        b.update(status="deleted", deleted_at=t0); save("bot:" + b["id"], b); stat["deleted"] += 1
+                        b.update(status="deleted", deleted_at=t0); save("bot:" + b["id"], b); stat["deleted"] += 1; db("HINCRBY", "churn:" + day, "deleted", 1)
                         alert_user(uid, "Bot deleted", f"{b['name']} was deleted after {GRACE // 86400} days without coins.")
                 elif age >= GRACE - 86400 and not b.get("warned"):
                     b["warned"] = True; save("bot:" + b["id"], b)
@@ -847,22 +910,31 @@ def cron():
     for uid, names in charged.items():
         n = coins(uid); per = DAILY * len(names)
         (alert_user if n < per * 3 else notify)(uid, "Daily maintenance", f"{per} coins charged for {len(names)} bot(s). Balance: {n} coins." + (f" Low balance: about {n // per} day(s) left. Buy coins so your bots don't pause." if n < per * 3 else ""))
+    remind_deposits()
     alert(f"Billing {day}: {stat['charged']} coins charged, {stat['paused']} paused, {stat['deleted']} deleted.")
     return jsonify(stat)
 
 # ============================== admin ==============================
 def admin_ok(): return session.get("admin", 0) > now()
+def role(): return session.get("role", "owner")
+HELPER_OK = {"whoami", "deposits", "dep_ok", "dep_no", "tickets", "treply", "tclose", "users", "logout"}
+READS = {"whoami", "overview", "analytics", "users", "bots", "apps", "tickets", "deposits", "settings"}
 
 @app.post("/api/admin/login")
 def admin_login():
     limit("alogin", 8, 900)
     d = body(); secret = clean("ADMIN_TOTP_SECRET")
     ok = all(clean(env) and hmac.compare_digest(str(d.get(f, "")).strip().encode(), clean(env).encode()) for f, env in (("username", "ADMIN_USERNAME"), ("password", "ADMIN_PASSWORD")))
-    ok = ok and clean("SECRET_KEY") and (not secret or totp_ok(secret, d.get("code", "")))
-    db("LPUSH", "adminlog", json.dumps({"ts": now(), "ip": ip(), "ok": bool(ok)})); db("LTRIM", "adminlog", 0, 29)
-    if not ok: raise Fail("Wrong login details, or admin variables are not set.", 401)
-    session["admin"] = now() + 8 * 3600
-    return jsonify(ok=True, totp=bool(secret))
+    ok = bool(ok and clean("SECRET_KEY") and (not secret or totp_ok(secret, d.get("code", ""))))
+    helper = None
+    if not ok:
+        nm = str(d.get("username", "")).strip().lower()
+        h = load("helper:" + nm) if re.fullmatch(r"[a-z0-9_]{3,20}", nm) and clean("SECRET_KEY") else None
+        if h and check_password_hash(h["pw"], str(d.get("password", ""))): helper = nm
+    db("LPUSH", "adminlog", json.dumps({"ts": now(), "ip": ip(), "ok": ok or bool(helper), "who": helper or "owner"})); db("LTRIM", "adminlog", 0, 29)
+    if not ok and not helper: raise Fail("Wrong login details, or admin variables are not set.", 401)
+    session["admin"] = now() + 8 * 3600; session["role"] = "owner" if ok else "helper"; session["who"] = helper or "owner"
+    return jsonify(ok=True, totp=bool(secret), role=session["role"])
 
 def admin_apps():
     icons = hmap("icons")
@@ -874,6 +946,11 @@ def clip(v, n=200): return str(v or "")[:n]
 def admin(action):
     if not admin_ok(): raise Fail("Sign in first.", 401)
     d = body()
+    if role() != "owner":
+        if action not in HELPER_OK: raise Fail("Your role cannot do that.", 403)
+        if not db("GET", "helper:" + session.get("who", "")): session.pop("admin", None); raise Fail("Sign in first.", 401)
+    if action == "whoami": return jsonify(role=role(), who=session.get("who", "owner"))
+    if action == "analytics": return jsonify(cached("analytics", 300, build_analytics))
     if action == "overview":
         bots = mload("bot:", db("LRANGE", "allbots", 0, -1) or [])
         counts = {}
@@ -881,14 +958,15 @@ def admin(action):
         daily = {}
         for x in (json.loads(r) for r in db("LRANGE", "alltopups", 0, 299) or []):
             k = time.strftime("%Y-%m-%d", time.gmtime(x["ts"])); daily[k] = daily.get(k, 0) + x["amount"]
+        pend = [x for x in mload("dep:", db("LRANGE", "deposits", 0, 99) or []) if x["status"] == "pending"]; remind_deposits()
         c = credits()
         return jsonify(users=db("LLEN", "users"), bots=counts, revenue=sorted(daily.items())[-14:], total=sum(daily.values()), credits=c,
                        paused=bool(db("GET", "paused")), log=[json.loads(x) for x in db("LRANGE", "adminlog", 0, 7) or []], totp=bool(clean("ADMIN_TOTP_SECRET")), margin=margin(), mail=mail_on(), sms=sms_on(),
-                       deposits_pending=sum(1 for x in mload("dep:", db("LRANGE", "deposits", 0, 99) or []) if x["status"] == "pending"))
+                       deposits_pending=len(pend), deposits_old=sum(1 for x in pend if now() - x["ts"] > 21600), last_backup=int(db("GET", "lastbackup") or 0))
     if action == "users":
         users = mload("user:", db("LRANGE", "users", 0, 199) or [])
         wallets = db("MGET", *["wallet:" + u["id"] for u in users]) if users else []
-        return jsonify([{"id": u["id"], "username": u["username"], "email": u["email"], "created": u["created"], "banned": bool(u.get("banned")), "coins": int(w or 0), "country": u.get("country", "KE"), "phone": u.get("phone", "")} for u, w in zip(users, wallets)])
+        return jsonify([{"id": u["id"], "username": u["username"], "email": u["email"], "created": u["created"], "banned": bool(u.get("banned")), "coins": int(w or 0), "country": u.get("country", "KE"), "phone": u.get("phone", ""), "reseller": u.get("reseller")} for u, w in zip(users, wallets)])
     if action == "bots": return jsonify([bot_view(b) | {"owner": b.get("owner")} for b in mload("bot:", db("LRANGE", "allbots", 0, 99) or [])])
     if action == "apps": return jsonify(admin_apps())
     if action == "tickets": return jsonify(mload("ticket:", db("LRANGE", "tickets", 0, 49) or []))
@@ -897,8 +975,11 @@ def admin(action):
     if action == "settings":
         return jsonify(notice=db("GET", "notice") or "", support=db("GET", "support") or "", reviews=[json.loads(x) for x in db("LRANGE", "allreviews", 0, 29) or []],
                        announcements=[json.loads(x) for x in db("LRANGE", "announcements", 0, 9) or []],
-                       pay=payinfo(), tiers=tiers_text(), legal={k: legal_text(k) for k in LEGAL})
+                       pay=payinfo(), tiers=tiers_text(), legal={k: legal_text(k) for k in LEGAL},
+                       promos=[{"code": k, **json.loads(v), "left": int(db("GET", "promoleft:" + k) or 0)} for k, v in list(hmap("promolist").items())[:30]],
+                       helpers=sorted(hmap("helpers")), audit=[json.loads(x) for x in db("LRANGE", "audit", 0, 39) or []])
     msg = None
+    if action not in READS: db("LPUSH", "audit", json.dumps({"ts": now(), "who": session.get("who", "owner"), "action": action, "target": clip(d.get("id") or d.get("code") or d.get("username") or "", 30)})); db("LTRIM", "audit", 0, 199)
     if action in ("adjust", "ban", "unban", "resetpw"):
         u = load("user:" + clip(d.get("id"), 20))
         if not u: raise Fail("User not found.", 404)
@@ -926,10 +1007,13 @@ def admin(action):
         if not title or not text: raise Fail("Add a title and a message.")
         db("LPUSH", "announcements", json.dumps({"ts": now(), "title": title, "text": text, "to": d.get("to") if d.get("to") in COUNTRIES else "all"})); db("LTRIM", "announcements", 0, 49)
     elif action == "promo":
-        code, n, uses = norm(d.get("code")), whole(d.get("coins"), 0, 5000), whole(d.get("uses"), 0, 10000)
-        if not code or n is None or uses is None: raise Fail("Enter a code, coins and number of uses.")
-        if n == 0: db("DEL", "promo:" + code)
-        else: db("SET", "promo:" + code, n); db("SET", "promoleft:" + code, uses)
+        code, n, uses = norm(d.get("code")), whole(d.get("coins"), 0, 5000), whole(d.get("uses") or 1, 0, 10000)
+        if len(code) < 3: raise Fail("Enter a code of at least 3 letters or numbers, for example WELCOME.")
+        if n is None or uses is None: raise Fail("Enter coins (1 to 5000) and the number of uses.")
+        if n == 0: db("DEL", "promo:" + code); db("DEL", "promoleft:" + code); db("HDEL", "promolist", code)
+        else:
+            if uses < 1: raise Fail("Uses must be at least 1.")
+            db("SET", "promo:" + code, n); db("SET", "promoleft:" + code, uses); db("HSET", "promolist", code, json.dumps({"coins": n, "uses": uses, "ts": now()}))
     elif action == "notice":
         text = clip(d.get("text"), 300).strip(); db("SET", "notice", text) if text else db("DEL", "notice")
     elif action == "support":
@@ -963,6 +1047,19 @@ def admin(action):
     elif action == "seed":
         have = {x["repo"] for x in load("extra") or []}
         save("extra", (load("extra") or []) + [{"id": "x" + secrets.token_hex(4), "extra": True, "node": "24", **a} for a in APPS if a["repo"] not in have])
+    elif action == "reseller":
+        u = load("user:" + clip(d.get("id"), 20))
+        bn, cm = whole(d.get("bonus") or 0, 0, 50), whole(d.get("commission") or 0, 0, 50)
+        if not u or bn is None or cm is None: raise Fail("Enter bonus and commission between 0 and 50.")
+        if bn or cm: u["reseller"] = {"bonus": bn, "commission": cm}
+        else: u.pop("reseller", None)
+        save("user:" + u["id"], u); notify(u["id"], "Reseller account", f"Your account now earns {bn}% extra bonus on purchases and {cm}% commission on coins bought by people you refer." if (bn or cm) else "Your reseller benefits were removed.")
+    elif action == "helper_add":
+        nm, pw = clip(d.get("username"), 20).strip().lower(), str(d.get("password", ""))
+        if not re.fullmatch(r"[a-z0-9_]{3,20}", nm) or nm == clean("ADMIN_USERNAME").lower() or len(pw) < 10: raise Fail("Username: 3 to 20 letters or numbers. Password: at least 10 characters.")
+        save("helper:" + nm, {"pw": generate_password_hash(pw, method="pbkdf2:sha256"), "created": now()}); db("HSET", "helpers", nm, now())
+    elif action == "helper_del":
+        nm = clip(d.get("username"), 20).strip().lower(); db("DEL", "helper:" + nm); db("HDEL", "helpers", nm)
     elif action == "bulk":
         added = []
         for line in str(d.get("text", "")).splitlines()[:50]:
@@ -998,17 +1095,19 @@ def admin(action):
     elif action == "dep_ok":
         dep, n = load("dep:" + clip(d.get("id"), 20)), whole(d.get("coins"), 1, 100000)
         if not dep or dep["status"] != "pending" or not n: raise Fail("Enter the number of coins to add. Only waiting deposits can be approved.")
+        if role() != "owner" and n > cfg_int("HELPER_MAX_COINS", 500): raise Fail(f"Approvals above {cfg_int('HELPER_MAX_COINS', 500)} coins need the owner.")
         if not db("SET", "depcr:" + dep["id"], 1, "NX"): raise Fail("This deposit was already processed.")
         cur = dep.get("currency", "KES")
-        credit(dep["uid"], n, f"Manual deposit {cur} {dep['amount']}", "topup")
-        dep.update(status="approved", coins=n, done=now()); save("dep:" + dep["id"], dep)
+        credit(dep["uid"], n, f"Manual deposit {cur} {dep['amount']}", "topup", rid=make_receipt(dep["uid"], n, 0, dep["amount"], cur, dep["method"], dep.get("ref")))
+        dep.update(status="approved", coins=n, done=now(), by=session.get("who", "owner")); save("dep:" + dep["id"], dep)
         db("LPUSH", "alltopups", json.dumps({"ts": now(), "amount": int(dep["amount"] / rates().get(dep.get("country", "KE"), 1.0)), "coins": n, "uid": dep["uid"]})); db("LTRIM", "alltopups", 0, 999)
         alert_user(dep["uid"], "Deposit confirmed", f"{n} coins were added to your wallet for your {cur} {dep['amount']} payment.")
-        referral_reward(dep["uid"]); resume_paused(dep["uid"])
+        after_credit(dep["uid"], n)
     elif action == "dep_no":
         dep = load("dep:" + clip(d.get("id"), 20))
         if not dep or dep["status"] != "pending": raise Fail("Deposit not found or already processed.")
-        dep.update(status="rejected", note=clip(d.get("reason"), 200), done=now()); save("dep:" + dep["id"], dep)
+        dep.update(status="rejected", note=clip(d.get("reason"), 200), done=now(), by=session.get("who", "owner")); save("dep:" + dep["id"], dep)
+        db("DEL", "usedref:" + str(dep.get("refkey", "x"))); db("DEL", "usedshot:" + str(dep.get("shotkey", "x")))   # let them resubmit a corrected deposit
         alert_user(dep["uid"], "Deposit not confirmed", f"We could not confirm your {dep.get('currency', 'KES')} {dep['amount']} deposit. {dep['note']} Contact support with your payment details.")
     elif action == "payinfo":
         rate = lambda v: re.sub(r"[^0-9.]", "", clip(v, 10))
@@ -1031,7 +1130,8 @@ def admin(action):
 
 @app.get("/admin/backup.json")
 def backup():
-    if not admin_ok(): raise Fail("Sign in first.", 401)
+    if not admin_ok() or role() != "owner": raise Fail("Owner sign-in required.", 401)
+    db("SET", "lastbackup", now())
     ids = db("LRANGE", "users", 0, -1) or []
     wl = db("MGET", *["wallet:" + i for i in ids]) if ids else []
     return Response(json.dumps({"extra": load("extra") or [], "settings": load("settings") or {}, "users": mload("user:", ids),
@@ -1040,12 +1140,54 @@ def backup():
 
 @app.get("/admin/export.csv")
 def export():
-    if not admin_ok(): raise Fail("Sign in first.", 401)
+    if not admin_ok() or role() != "owner": raise Fail("Owner sign-in required.", 401)
     q = lambda v: '"' + ("'" if str(v)[:1] in "=+-@" else "") + str(v).replace('"', '""') + '"'
     lines = ["time,user,kes,coins"]
     for r in db("LRANGE", "alltopups", 0, 999) or []:
         x = json.loads(r); lines.append(",".join(q(x.get(k, "")) for k in ("ts", "uid", "amount", "coins")))
     return Response("\n".join(lines), mimetype="text/csv", headers={"Content-Disposition": "attachment; filename=topups.csv"})
+
+_trk = {}
+@app.post("/api/track")
+def track():
+    d, k = body(), (ip(), now() // 60)
+    if len(_trk) > 5000: _trk.clear()
+    _trk[k] = _trk.get(k, 0) + 1
+    if _trk[k] > 40: return jsonify(ok=True)   # per-address cap, kept in memory so it costs no Redis commands
+    day = today()
+    db("PFADD", "vis:" + day, hashlib.sha256(f"{ip()}|{request.headers.get('User-Agent', '')}|{day}|{clean('SECRET_KEY')}".encode()).hexdigest()[:16])
+    name = re.sub(r"[^\w-]", "", str(d.get("p", "")))[:30]
+    if d.get("t") == "page" and name: db("HINCRBY", "pv:" + day, name, 1)
+    elif d.get("t") == "app" and name and d.get("a") in ("view", "click", "share", "compare"): db("HINCRBY", "appc:" + day, name + ":" + d["a"], 1)
+    if d.get("new"): db("HINCRBY", "ctry:" + day, (request.headers.get("x-vercel-ip-country", "") or "??")[:2].upper(), 1)
+    return jsonify(ok=True)
+
+def build_analytics():
+    base = now() + 3 * 3600
+    days = [time.strftime("%Y-%m-%d", time.gmtime(base - i * 86400)) for i in range(13, -1, -1)]
+    vis = [int(db("PFCOUNT", "vis:" + x) or 0) for x in days]
+    pages, apps, ctry, signups, paid, churn = {}, {}, {}, {}, {}, {"paused": 0, "deleted": 0}
+    for x in days:
+        for k, v in hmap("pv:" + x).items(): pages[k] = pages.get(k, 0) + int(v)
+        for k, v in hmap("appc:" + x).items():
+            tid, _, a = k.partition(":"); apps.setdefault(tid, {})[a] = apps.get(tid, {}).get(a, 0) + int(v)
+        for src, dst in (("ctry:", ctry), ("signups:", signups), ("paid:", paid), ("churn:", churn)):
+            for k, v in hmap(src + x).items(): dst[k] = dst.get(k, 0) + int(v)
+    names, sold = {t["id"]: t["name"] for t in all_apps()}, hmap("sales")
+    top = sorted(({"name": names.get(t, t), "click": a.get("click", 0), "view": a.get("view", 0), "share": a.get("share", 0), "compare": a.get("compare", 0), "deploys": int(sold.get(t, 0))} for t, a in apps.items()), key=lambda r: -(r["click"] + r["view"]))[:15]
+    return {"days": list(zip(days, vis)), "today": vis[-1], "week": int(db("PFCOUNT", *["vis:" + x for x in days[-7:]]) or 0),
+            "fortnight": int(db("PFCOUNT", *["vis:" + x for x in days]) or 0), "pages": sorted(pages.items(), key=lambda p: -p[1]), "apps": top,
+            "countries": sorted(ctry.items(), key=lambda p: -p[1]), "signups": {"total": sum(signups.values()), "by": signups},
+            "paid": {"total": sum(paid.values()), "by": paid}, "churn": {"paused": churn.get("paused", 0), "deleted": churn.get("deleted", 0)},
+            "deploys": sum(int(v) for v in sold.values())}
+
+@app.get("/receipt/<rid>")
+def receipt(rid):
+    u = me(False)
+    if not u: return redirect("/#/auth")
+    r = load("rcpt:" + re.sub(r"[^\w-]", "", rid))
+    if not r or r["uid"] != u["id"]: raise Fail("Receipt not found.", 404)
+    return render_template("receipt.html", r=r, when=time.strftime("%d %b %Y, %H:%M", time.gmtime(r["ts"] + 3 * 3600)))
 
 # ============================== pages ==============================
 LEGAL = {
@@ -1084,6 +1226,7 @@ def public_status():
 def app_page(aid):
     t = next((t for t in templates() if t["id"] == re.sub(r"[^\w-]", "", aid)), None)
     if not t: raise Fail("App not found.", 404)
+    db("HINCRBY", "appc:" + today(), t["id"] + ":view", 1)
     return render_template("appview.html", t=t, base=site(), daily=DAILY)
 
 @app.get("/sitemap.xml")
