@@ -8,3 +8,11 @@
 7. Run /api/cron once by hand (Authorization: Bearer YOUR_CRON_SECRET) and confirm one day's charge.
 8. Download a backup from admin every week.
 9. Watch Upstash usage (free plan: 500,000 commands a month) and Martian credits.
+
+## Neon Auth (managed sign-up and sign-in)
+1. In the Neon Console, open your project, turn on Auth, and copy the Auth URL (it ends in /auth).
+2. In Vercel set NEON_AUTH_BASE_URL to that URL, and set SITE_URL to your live address (for example https://your-site.vercel.app).
+3. In Neon Console > Auth > Configuration, add your live address (and your custom domain, if any) to the trusted origins. Without this, sign-up fails with a message about the website address.
+4. Choose in Neon whether email verification is required. Neon sends the verification and password-reset emails.
+5. Redeploy and open /api/health while signed in to admin: neon_auth should say HTTP 200.
+6. Without NEON_AUTH_BASE_URL the site uses its built-in sign-in, so nothing breaks if you remove it.

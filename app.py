@@ -233,6 +233,33 @@ def remind_deposits():
     if old: alert(f"{len(old)} deposit(s) have waited more than 6 hours. Screenshots are deleted after 12 hours. Open /admin, then deposits.")
     return len(old)
 
+# ---- Neon Auth (managed sign-up and sign-in). Used only when NEON_AUTH_BASE_URL is set.
+def neon_on(): return bool(clean("NEON_AUTH_BASE_URL"))
+
+def neon(path, payload=None, method="POST"):
+    try:
+        r = requests.request(method, clean("NEON_AUTH_BASE_URL").rstrip("/") + path, json=payload if method == "POST" else None,
+                             headers={"Content-Type": "application/json", "Origin": site()}, timeout=15)
+    except requests.RequestException: raise Fail("The sign-in service is not responding. Please try again shortly.", 502)
+    try: data = r.json()
+    except ValueError: data = {}
+    return r.status_code, data if isinstance(data, dict) else {}
+
+def neon_msg(status, data):
+    code, text = str(data.get("code", "")).upper(), str(data.get("message") or data.get("error") or "")
+    if "ORIGIN" in code or "origin" in text.lower(): return "Sign-in is not set up for this website address yet. The owner must add it to the Neon Auth trusted origins."
+    if "ALREADY_EXISTS" in code or "already exists" in text.lower(): return "That email is already registered."
+    if "NOT_VERIFIED" in code or "not verified" in text.lower(): return "Please verify your email first. We sent you a link."
+    if status == 429: return "Too many attempts. Wait a while and try again."
+    if code.startswith("INVALID") or status in (400, 401): return "Wrong email, username or password."
+    return text[:150] or "The sign-in service refused that request."
+
+def neon_forgot(email):
+    for path in ("/request-password-reset", "/forget-password"):   # newer and older Better Auth names
+        st, _ = neon(path, {"email": email, "redirectTo": site() + "/reset"})
+        if st != 404: return st < 400
+    return False
+
 def alert(text):
     tok, chat = clean("TELEGRAM_BOT_TOKEN"), clean("TELEGRAM_CHAT_ID")
     if tok and chat:
@@ -251,11 +278,13 @@ def totp_ok(secret, code):
 @app.get("/api/health")
 def health():
     if not admin_ok(): return jsonify(ok=True)
-    out = {v: bool(clean(v)) for v in ("MARTIAN_API_KEY", "TECHLAND_KEY", "ADMIN_USERNAME", "ADMIN_PASSWORD", "SECRET_KEY", "CRON_SECRET")}
+    out = {v: bool(clean(v)) for v in ("MARTIAN_API_KEY", "TECHLAND_KEY", "ADMIN_USERNAME", "ADMIN_PASSWORD", "SECRET_KEY", "CRON_SECRET", "NEON_AUTH_BASE_URL")}
     for name, check in (("redis", lambda: db("PING")), ("martian", lambda: martian("GET", "/account"))):
         try: check(); out[name] = "ok"
         except Fail as e: out[name] = e.msg
         except Exception as e: out[name] = why(e) if isinstance(e, requests.RequestException) else where(e)
+    try: out["neon_auth"] = f"HTTP {neon('/ok', method='GET')[0]}" if neon_on() else "off (using built-in sign-in)"
+    except Fail as e: out["neon_auth"] = e.msg
     out["martian_address"] = MARTIAN
     return jsonify(out)
 
@@ -352,8 +381,8 @@ def unread(u):
 
 def me_payload(u):
     return {"user": {"username": u["username"], "email": u["email"], "created": u["created"]}, "coins": coins(u["id"]), "unread": unread(u),
-            "verified": bool(u.get("verified")), "mail": mail_on(), "phone": u.get("phone", ""), "sms": bool(u.get("sms")),
-            "country": u.get("country", "KE"), "lang": u.get("lang", "en"), "reseller": u.get("reseller")}
+            "verified": bool(u.get("verified")), "mail": mail_on() or neon_on(), "phone": u.get("phone", ""), "sms": bool(u.get("sms")),
+            "country": u.get("country", "KE"), "lang": u.get("lang", "en"), "reseller": u.get("reseller"), "neon": bool(u.get("neon_id"))}
 
 @app.post("/api/register")
 def register():
@@ -373,28 +402,59 @@ def register():
     if not db("SET", "email:" + email, uid, "NX"): raise Fail("That email is already registered.")
     if not db("SET", "uname:" + name.lower(), uid, "NX"):
         db("DEL", "email:" + email); raise Fail("That username is taken.")
+    def release(): db("DEL", "email:" + email); db("DEL", "uname:" + name.lower()); db("DEL", "pending:" + email)
     ref = db("GET", "uname:" + str(d.get("ref", "")).strip().lower()) if d.get("ref") else None
-    if ref: db("INCR", "refcount:" + ref)
-    u = {"id": uid, "username": name, "email": email, "pw": generate_password_hash(pw, method="pbkdf2:sha256"),
-         "created": now(), "seen": now(), "ref_by": ref or "", "pwv": 0, "country": country, "phone": phone, "lang": lang,
+    u = {"id": uid, "username": name, "email": email, "created": now(), "seen": now(), "ref_by": ref or "", "pwv": 0, "country": country, "phone": phone, "lang": lang,
          "ip": hashlib.sha256((ip() + clean("SECRET_KEY")).encode()).hexdigest()[:12]}
-    save("user:" + uid, u); db("RPUSH", "users", uid); db("HINCRBY", "signups:" + today(), country, 1)
-    if mail_on():
+    needs_verify = False
+    if neon_on():
+        db("SET", "pending:" + email, json.dumps({"uid": uid, "u": u}), "EX", 86400)   # lets us finish setup if anything fails after the account is created
+        try: st, data = neon("/sign-up/email", {"email": email, "password": pw, "name": name, "callbackURL": site() + "/"})
+        except Fail: release(); raise
+        if st >= 400: release(); raise Fail(neon_msg(st, data))
+        nu = data.get("user") or {}
+        u["neon_id"], u["verified"] = str(nu.get("id") or ""), bool(nu.get("emailVerified"))
+        needs_verify = not data.get("token")   # no session token means the email must be confirmed first
+    else:
+        u["pw"] = generate_password_hash(pw, method="pbkdf2:sha256")
+    if ref: db("INCR", "refcount:" + ref)
+    save("user:" + uid, u); db("RPUSH", "users", uid); db("HINCRBY", "signups:" + today(), country, 1); db("DEL", "pending:" + email)
+    if mail_on() and not neon_on():
         tok = secrets.token_urlsafe(24); db("SET", "verify:" + tok, uid, "EX", 604800)
         send_mail(email, "Verify your BOT HOST email", f"Welcome {name}! Please confirm your email:\n{site()}/#/verify?t={tok}")
     notify(uid, "Welcome to BOT HOST", f"Your account is ready. Add at least {min_deploy()} coins in Wallet, then deploy for free. Each running bot costs {DAILY} coins a day.")
+    if needs_verify: return jsonify(verify_email=True, message="Account created. We sent a link to your email. Open it to verify, then sign in.")
     session.clear(); session["uid"] = uid; session["pwv"] = 0; session.permanent = True
     return jsonify(me_payload(u))
+
+def recover_pending(email, nu):
+    p = load("pending:" + email)
+    if not p: return None
+    u = {**p["u"], "neon_id": str(nu.get("id") or ""), "verified": bool(nu.get("emailVerified"))}
+    save("user:" + p["uid"], u); db("RPUSH", "users", p["uid"]); db("DEL", "pending:" + email)
+    return u
 
 @app.post("/api/login")
 def login():
     limit("login", 60, 900)   # generous: many people share one mobile-network address
     d = body()
-    ident = str(d.get("id", "")).strip().lower()[:120]
+    ident, pw = str(d.get("id", "")).strip().lower()[:120], str(d.get("password", ""))
     limit("loginid", 8, 900, ident)
     uid = db("GET", ("email:" if "@" in ident else "uname:") + ident)
     u = load("user:" + uid) if uid else None
-    if not u or not check_password_hash(u["pw"], str(d.get("password", ""))): raise Fail("Wrong email, username or password.", 401)
+    wrong = Fail("Wrong email, username or password.", 401)
+    if neon_on() and not (u and u.get("pw") and not u.get("neon_id")):   # accounts made before Neon Auth still use their old password below
+        email = u["email"] if u else ident if "@" in ident else ""
+        if not email: raise wrong
+        st, data = neon("/sign-in/email", {"email": email, "password": pw})
+        if st >= 400: raise Fail(neon_msg(st, data), 403 if st == 403 else 401)
+        nu = data.get("user") or {}
+        if not u: u = recover_pending(email, nu)
+        if not u: raise Fail("No BOT HOST account found for this email. Please create an account.", 404)
+        uid = u["id"]
+        if (nu.get("emailVerified") and not u.get("verified")) or (nu.get("id") and not u.get("neon_id")):
+            u.update(verified=u.get("verified") or bool(nu.get("emailVerified")), neon_id=u.get("neon_id") or str(nu.get("id") or "")); save("user:" + uid, u)
+    elif not u or not u.get("pw") or not check_password_hash(u["pw"], pw): raise wrong
     if u.get("banned"): raise Fail("This account has been suspended. Contact support.", 403)
     session.clear(); session["uid"] = uid; session["pwv"] = u.get("pwv", 0); session.permanent = True
     return jsonify(me_payload(u))
@@ -412,6 +472,10 @@ def whoami():
 def password():
     u = me(); limit("pw", 5, 900, u["id"])
     d = body()
+    if u.get("neon_id") and neon_on():
+        neon_forgot(u["email"])
+        return jsonify(ok=True, message="We emailed you a link to choose a new password.")
+    if not u.get("pw"): raise Fail("Use the reset email option to change your password.")
     if not check_password_hash(u["pw"], str(d.get("old", ""))): raise Fail("Your current password is wrong.")
     if not 8 <= len(str(d.get("new", ""))) <= 100: raise Fail("New password must be 8 to 100 characters.")
     if weak_pw(str(d["new"]), u["username"], u["email"]): raise Fail("That password is too easy to guess. Choose a stronger one.")
@@ -447,15 +511,35 @@ def verify():
 @app.post("/api/verify/resend")
 def verify_resend():
     u = me(); limit("vresend", 3, 3600, u["id"])
+    if neon_on() and u.get("neon_id") and not u.get("verified"):
+        if neon("/send-verification-email", {"email": u["email"], "callbackURL": site() + "/"})[0] >= 400: raise Fail("Could not send the email. Try again later.", 502)
+        return jsonify(ok=True)
     if not mail_on() or u.get("verified"): raise Fail("Nothing to verify.")
     send_verify(u)
     return jsonify(ok=True)
+
+@app.post("/api/verify/send")
+def verify_send():
+    limit("vsend", 10, 3600)
+    email = str(body().get("email", "")).strip().lower()
+    u = load("user:" + (db("GET", "email:" + email) or "x")) if email else None
+    if neon_on() and u and u.get("neon_id") and not u.get("verified"): neon("/send-verification-email", {"email": email, "callbackURL": site() + "/"})
+    return jsonify(message="If that email still needs verifying, we sent a new link.")
+
+@app.get("/reset")
+def reset_landing():
+    tok = re.sub(r"[^\w-]", "", request.args.get("token", ""))
+    return redirect("/#/reset?t=" + tok if tok else "/#/auth")
 
 @app.post("/api/forgot")
 def forgot():
     limit("forgot", 20, 3600)
     email = str(body().get("email", "")).strip().lower()
     uid = db("GET", "email:" + email) if email else None
+    fu = load("user:" + uid) if uid else None
+    if neon_on() and not (fu and fu.get("pw") and not fu.get("neon_id") and mail_on()):   # old built-in accounts below still use our own reset email
+        if fu and fu.get("neon_id"): neon_forgot(email)
+        return jsonify(message="If that email has an account, we sent a reset link.")
     if uid and mail_on():
         tok = secrets.token_urlsafe(24); db("SET", "reset:" + tok, uid, "EX", 3600)
         send_mail(email, "Reset your BOT HOST password", f"Use this link within 1 hour:\n{site()}/#/reset?t={tok}\nIf you did not ask for this, ignore this email.")
@@ -469,6 +553,10 @@ def reset():
     uid = db("GET", "reset:" + tok) if tok else None
     u = load("user:" + uid) if uid else None
     pw = str(d.get("password", ""))
+    if neon_on() and tok and not uid:   # the link came from the sign-in service
+        if not 8 <= len(pw) <= 100 or weak_pw(pw): raise Fail("Choose a stronger password of 8 to 100 characters.")
+        if neon("/reset-password", {"newPassword": pw, "token": tok})[0] >= 400: raise Fail("This reset link is invalid or has expired.")
+        return jsonify(ok=True)
     if not u: raise Fail("This reset link is invalid or has expired.")
     if weak_pw(pw, u["username"], u["email"]): raise Fail("That password is too easy to guess. Choose a stronger one.")
     if not 8 <= len(pw) <= 100: raise Fail("Password must be 8 to 100 characters.")
@@ -497,7 +585,10 @@ def export_me():
 @app.post("/api/account/delete")
 def delete_account():
     u = me(); limit("delacc", 3, 3600, u["id"])
-    if not check_password_hash(u["pw"], str(body().get("password", ""))): raise Fail("Wrong password.")
+    pw = str(body().get("password", ""))
+    if u.get("neon_id") and neon_on():
+        if neon("/sign-in/email", {"email": u["email"], "password": pw})[0] >= 400: raise Fail("Wrong password.")
+    elif not u.get("pw") or not check_password_hash(u["pw"], pw): raise Fail("Wrong password.")
     bots = my_bots(u["id"])
     for b in bots:
         if b["status"] not in ("deleted", "failed") and not safe(delete_bot, b): raise Fail("Could not delete your bots right now. Try again in a few minutes.", 502)
@@ -568,7 +659,7 @@ def icon(iid):
 
 def build_status():
     paused, reason = sales_state()
-    return dict(paused=paused, reason=reason, support=db("GET", "support") or "", notice=db("GET", "notice") or "", daily=DAILY, coin_kes=COIN_KES, max_bots=cfg_int("MAX_BOTS", 5), grace_days=GRACE // 86400, tiers=tiers(), mail=mail_on(), sms=sms_on(), pay=payinfo(), min_deploy=min_deploy(), rates=rates(), currency=CURRENCY)
+    return dict(paused=paused, reason=reason, support=db("GET", "support") or "", notice=db("GET", "notice") or "", daily=DAILY, coin_kes=COIN_KES, max_bots=cfg_int("MAX_BOTS", 5), grace_days=GRACE // 86400, tiers=tiers(), mail=mail_on(), sms=sms_on(), pay=payinfo(), min_deploy=min_deploy(), rates=rates(), currency=CURRENCY, auth="neon" if neon_on() else "local")
 
 @app.get("/api/status")
 def status(): return public_json(cached("status", 30, build_status), 15)
@@ -966,7 +1057,7 @@ def admin(action):
     if action == "users":
         users = mload("user:", db("LRANGE", "users", 0, 199) or [])
         wallets = db("MGET", *["wallet:" + u["id"] for u in users]) if users else []
-        return jsonify([{"id": u["id"], "username": u["username"], "email": u["email"], "created": u["created"], "banned": bool(u.get("banned")), "coins": int(w or 0), "country": u.get("country", "KE"), "phone": u.get("phone", ""), "reseller": u.get("reseller")} for u, w in zip(users, wallets)])
+        return jsonify([{"id": u["id"], "username": u["username"], "email": u["email"], "created": u["created"], "banned": bool(u.get("banned")), "coins": int(w or 0), "country": u.get("country", "KE"), "phone": u.get("phone", ""), "reseller": u.get("reseller"), "auth": "neon" if u.get("neon_id") else "local"} for u, w in zip(users, wallets)])
     if action == "bots": return jsonify([bot_view(b) | {"owner": b.get("owner")} for b in mload("bot:", db("LRANGE", "allbots", 0, 99) or [])])
     if action == "apps": return jsonify(admin_apps())
     if action == "tickets": return jsonify(mload("ticket:", db("LRANGE", "tickets", 0, 49) or []))
@@ -994,6 +1085,8 @@ def admin(action):
             if u["banned"]:
                 for b in [b for b in my_bots(u["id"]) if b["status"] in ("running", "deploying")][:10]:
                     if safe(stop_bot, b): b["status"] = "stopped"; save("bot:" + b["id"], b)
+        elif u.get("neon_id") and neon_on():
+            neon_forgot(u["email"]); msg = "Reset email sent. This user's password is managed by the sign-in service."
         else:
             msg = secrets.token_urlsafe(9); u["pw"] = generate_password_hash(msg, method="pbkdf2:sha256"); save("user:" + u["id"], u)
     elif action in ("abot_stop", "abot_delete"):
