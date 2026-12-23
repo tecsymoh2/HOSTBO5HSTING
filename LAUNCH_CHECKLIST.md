@@ -16,3 +16,8 @@
 4. In Neon Console > Auth > Configuration, turn on Verify at sign-up and choose Verification code as the verification method. This makes Neon email 6-digit codes (and send one automatically at sign-up). Password reset also uses codes.
 5. Redeploy and open /api/health while signed in to admin: neon_auth should say HTTP 200.
 6. Without NEON_AUTH_BASE_URL the site uses its built-in sign-in, so nothing breaks if you remove it.
+
+## Daily coin billing (00:01 Nairobi time)
+- The scheduled job in vercel.json runs /api/cron. It only works when CRON_SECRET is set in Vercel and vercel.json is on the main branch. Vercel's free plan can start it up to an hour late.
+- As a backup, the first visits after 00:01 also do the billing in small batches, and each user's bots are charged when they open Wallet or My apps. Nobody is charged twice in one day.
+- Admin > Overview shows when billing last ran and has a "Run billing now" button.

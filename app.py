@@ -349,7 +349,7 @@ def sales_state():
 
 # ============================== accounts ==============================
 def notify(uid, title, text, email=False):
-    db("LPUSH", "notes:" + uid, json.dumps({"ts": now(), "title": title, "text": text})); db("LTRIM", "notes:" + uid, 0, 99)
+    db("LPUSH", "notes:" + uid, json.dumps({"id": secrets.token_hex(4), "ts": now(), "title": title, "text": text})); db("LTRIM", "notes:" + uid, 0, 99)
     if email and mail_on():
         u = load("user:" + uid)
         if u and u.get("verified") and db("INCR", "mailcap:" + time.strftime("%Y-%m-%d")) <= 300: send_mail(u["email"], "BOT HOST: " + title, text + "\n\n" + site())
@@ -373,8 +373,13 @@ def tx(uid, kind, n, note, rid=None):
 def credit(uid, n, note, kind="credit", rid=None):
     v = db("INCRBY", "wallet:" + uid, n); tx(uid, kind, n, note, rid); return v
 
-def mine_ann(u, n=10):
-    return [a for a in (json.loads(x) for x in db("LRANGE", "announcements", 0, n - 1) or []) if a.get("to", "all") in ("all", u.get("country", "KE"))]
+def ann_id(a): return a.get("id") or str(a["ts"])
+def nid(n): return n.get("id") or hashlib.sha1(f"{n['ts']}|{n['title']}|{n['text']}".encode()).hexdigest()[:10]
+
+def mine_ann(u, n=10, hidden=False):
+    gone = set(u.get("hidden_ann", []))   # updates this user deleted from their own account
+    return [a for a in (json.loads(x) for x in db("LRANGE", "announcements", 0, n - 1) or [])
+            if a.get("to", "all") in ("all", u.get("country", "KE")) and (hidden or ann_id(a) not in gone)]
 
 def unread(u):
     items = [json.loads(x) for x in db("LRANGE", "notes:" + u["id"], 0, 29) or []] + mine_ann(u)
@@ -469,7 +474,7 @@ def logout():
 
 @app.get("/api/me")
 def whoami():
-    u = me(False)
+    u = me(False); maybe_bill_safe()
     return jsonify(me_payload(u) if u else {"user": None})
 
 @app.post("/api/password")
@@ -490,12 +495,27 @@ def password():
 @app.get("/api/notifications")
 def notifications():
     u = me()
-    items = [{**json.loads(x), "kind": "you"} for x in db("LRANGE", "notes:" + u["id"], 0, 49) or []]
-    items += [{**a, "kind": "admin"} for a in mine_ann(u, 20) if a["ts"] >= u["created"]]
+    items = [{**n, "id": nid(n), "kind": "you"} for n in (json.loads(x) for x in db("LRANGE", "notes:" + u["id"], 0, 49) or [])]
+    items += [{**a, "id": ann_id(a), "kind": "admin"} for a in mine_ann(u, 20) if a["ts"] >= u["created"]]
     items.sort(key=lambda i: -i["ts"])
     out = [{**i, "new": i["ts"] > u.get("seen", 0)} for i in items[:50]]
     u["seen"] = now(); save("user:" + u["id"], u)
     return jsonify(out)
+
+@app.post("/api/notifications/delete")
+def note_delete():
+    u = me(); i = str(body().get("id", ""))[:20]
+    for raw in db("LRANGE", "notes:" + u["id"], 0, 99) or []:   # only this account's own list is ever searched
+        if nid(json.loads(raw)) == i: db("LREM", "notes:" + u["id"], 0, raw); return jsonify(ok=True)
+    if any(ann_id(a) == i for a in mine_ann(u, 50)):   # an update from the admin: hide it for this user only
+        u["hidden_ann"] = (u.get("hidden_ann", []) + [i])[-100:]; save("user:" + u["id"], u); return jsonify(ok=True)
+    raise Fail("Notification not found.", 404)
+
+@app.post("/api/notifications/clear")
+def note_clear():
+    u = me(); db("DEL", "notes:" + u["id"])
+    u["hidden_ann"] = ([ann_id(a) for a in mine_ann(u, 50)] + u.get("hidden_ann", []))[:100]; u["seen"] = now(); save("user:" + u["id"], u)
+    return jsonify(ok=True)
 
 # ---- email codes: verification and password reset use 6-digit codes, never links
 def make_code(): return f"{secrets.randbelow(10 ** 6):06d}"
@@ -718,7 +738,7 @@ def bot_view(b):
 
 @app.get("/api/bots")
 def bots():
-    u = me()
+    u = me(); bill_user(u)
     return jsonify([bot_view(b) for b in sync(my_bots(u["id"])) if b["status"] != "deleted"])
 
 def launch(u, t, base, d, count=True):
@@ -858,7 +878,7 @@ def advance_topup(tid):
 
 @app.get("/api/wallet")
 def wallet():
-    u = me(); uid = u["id"]; remind_deposits()
+    u = me(); uid = u["id"]; remind_deposits(); bill_user(u)
     pend = []
     for t in mload("topup:", db("LRANGE", "utopups:" + uid, 0, 4) or []):
         if t["status"] == "pending":
@@ -985,44 +1005,86 @@ def cron_remind():
     cron_auth(); db("DEL", "remind:lock")
     return jsonify(waiting=remind_deposits())
 
+def eat_seconds(): return (now() + 3 * 3600) % 86400   # seconds since midnight in Nairobi
+
+def daily_note(uid, day):
+    if db("SET", f"dnote:{day}:{uid}", 1, "NX", "EX", 172800):
+        notify(uid, "Daily maintenance", f"{DAILY} coins were charged for each of your running bots. Open Wallet to see your balance.")
+    if not db("GET", f"lowbal:{day}:{uid}"):
+        per = DAILY * (len([b for b in my_bots(uid) if b["status"] in ("running", "deploying")]) or 1); n = coins(uid)
+        if n < per * 3 and db("SET", f"lowbal:{day}:{uid}", 1, "NX", "EX", 172800):
+            alert_user(uid, "Low balance", f"Your coins last about {n // per} more day(s). Buy coins so your bots do not pause.")
+
+def bill_bot(b, day, t0, stat):
+    """Charge, pause or clean up one bot. Safe to run twice: a bot is charged only once per day."""
+    uid, st = b["uid"], b["status"]
+    try:
+        if st in ("running", "deploying"):
+            if not db("SET", f"billed:{day}:{b['id']}", 1, "NX", "EX", 172800): return
+            if db("DECRBY", "wallet:" + uid, DAILY) >= 0:
+                tx(uid, "fee", -DAILY, f"Daily maintenance: {b['name']}"); stat["charged"] += DAILY; daily_note(uid, day)
+            else:
+                db("INCRBY", "wallet:" + uid, DAILY)
+                b.update(status="paused", paused_at=t0); b.pop("warned", None); db("HINCRBY", "churn:" + day, "paused", 1)
+                if not safe(stop_bot, b): b["stop_pending"] = True
+                save("bot:" + b["id"], b); stat["paused"] += 1
+                alert_user(uid, "Bot paused: out of coins", f"{b['name']} was paused because your wallet is empty. Add coins within {GRACE // 86400} days or it will be deleted.")
+        elif st == "paused":
+            age = t0 - b.get("paused_at", t0)
+            if b.get("stop_pending") and safe(stop_bot, b): b.pop("stop_pending"); save("bot:" + b["id"], b)
+            if age >= GRACE:
+                if safe(delete_bot, b):
+                    b.update(status="deleted", deleted_at=t0); save("bot:" + b["id"], b); stat["deleted"] += 1; db("HINCRBY", "churn:" + day, "deleted", 1)
+                    alert_user(uid, "Bot deleted", f"{b['name']} was deleted after {GRACE // 86400} days without coins.")
+            elif age >= GRACE - 86400 and not b.get("warned"):
+                b["warned"] = True; save("bot:" + b["id"], b)
+                alert_user(uid, "Last chance", f"{b['name']} will be deleted within 24 hours unless you add coins.")
+        elif st == "deleted":
+            if b.get("delete_pending"):
+                if safe(delete_bot, b): b.pop("delete_pending"); save("bot:" + b["id"], b)
+            elif t0 - b.get("deleted_at", t0) > 30 * 86400:
+                db("LREM", "allbots", 0, b["id"]); db("DEL", "bot:" + b["id"])
+    except (Fail, requests.RequestException): pass
+
+def run_billing(via):
+    t0, day, stat = now(), today(), {"charged": 0, "paused": 0, "deleted": 0}
+    for b in mload("bot:", db("LRANGE", "allbots", 0, -1) or []): bill_bot(b, day, t0, stat)
+    db("SET", "lastbill", json.dumps({"ts": t0, "day": day, "via": via, **stat})); db("SET", "billdone:" + day, 1, "EX", 172800)
+    return day, stat
+
+_bill_day, _bill_users = "", {}
+def maybe_bill():
+    """Backup for the scheduled job: the first visits after 00:01 Nairobi time bill everyone in small batches."""
+    global _bill_day
+    day = today()
+    if _bill_day == day or eat_seconds() < 60: return
+    if db("GET", "billdone:" + day): _bill_day = day; return
+    key = "billcur:" + day
+    end = db("INCRBY", key, 10)
+    if end == 10: db("EXPIRE", key, 172800)
+    ids = db("LRANGE", "allbots", end - 10, end - 1) or []
+    if not ids:
+        db("SET", "billdone:" + day, 1, "EX", 172800); db("SET", "lastbill", json.dumps({"ts": now(), "day": day, "via": "visits"})); _bill_day = day; return
+    stat = {"charged": 0, "paused": 0, "deleted": 0}
+    for b in mload("bot:", ids): bill_bot(b, day, now(), stat)
+
+def maybe_bill_safe():
+    try: maybe_bill()
+    except Exception: pass
+
+def bill_user(u):
+    """Make sure this user's own bots are charged for today as soon as they open the app after 00:01."""
+    day = today()
+    if eat_seconds() < 60 or _bill_users.get(u["id"]) == day: return
+    stat = {"charged": 0, "paused": 0, "deleted": 0}
+    for b in my_bots(u["id"]): bill_bot(b, day, now(), stat)
+    if len(_bill_users) > 3000: _bill_users.clear()
+    _bill_users[u["id"]] = day
+
 @app.get("/api/cron")
 def cron():
     cron_auth()
-    t0 = now(); day = time.strftime("%Y-%m-%d", time.gmtime(t0 + 3 * 3600))   # Nairobi date
-    bots = mload("bot:", db("LRANGE", "allbots", 0, -1) or [])
-    stat, charged = {"charged": 0, "paused": 0, "deleted": 0}, {}
-    for b in bots:
-        uid, st = b["uid"], b["status"]
-        try:
-            if st in ("running", "deploying"):
-                if not db("SET", f"billed:{day}:{b['id']}", 1, "NX", "EX", 172800): continue
-                if db("DECRBY", "wallet:" + uid, DAILY) >= 0:
-                    tx(uid, "fee", -DAILY, f"Daily maintenance: {b['name']}"); charged.setdefault(uid, []).append(b["name"]); stat["charged"] += DAILY
-                else:
-                    db("INCRBY", "wallet:" + uid, DAILY)
-                    b.update(status="paused", paused_at=t0); b.pop("warned", None); db("HINCRBY", "churn:" + day, "paused", 1)
-                    if not safe(stop_bot, b): b["stop_pending"] = True
-                    save("bot:" + b["id"], b); stat["paused"] += 1
-                    alert_user(uid, "Bot paused: out of coins", f"{b['name']} was paused because your wallet is empty. Add coins within {GRACE // 86400} days or it will be deleted.")
-            elif st == "paused":
-                age = t0 - b.get("paused_at", t0)
-                if b.get("stop_pending") and safe(stop_bot, b): b.pop("stop_pending"); save("bot:" + b["id"], b)
-                if age >= GRACE:
-                    if safe(delete_bot, b):
-                        b.update(status="deleted", deleted_at=t0); save("bot:" + b["id"], b); stat["deleted"] += 1; db("HINCRBY", "churn:" + day, "deleted", 1)
-                        alert_user(uid, "Bot deleted", f"{b['name']} was deleted after {GRACE // 86400} days without coins.")
-                elif age >= GRACE - 86400 and not b.get("warned"):
-                    b["warned"] = True; save("bot:" + b["id"], b)
-                    alert_user(uid, "Last chance", f"{b['name']} will be deleted within 24 hours unless you add coins.")
-            elif st == "deleted":
-                if b.get("delete_pending"):
-                    if safe(delete_bot, b): b.pop("delete_pending"); save("bot:" + b["id"], b)
-                elif t0 - b.get("deleted_at", t0) > 30 * 86400:
-                    db("LREM", "allbots", 0, b["id"]); db("DEL", "bot:" + b["id"])
-        except (Fail, requests.RequestException): continue
-    for uid, names in charged.items():
-        n = coins(uid); per = DAILY * len(names)
-        (alert_user if n < per * 3 else notify)(uid, "Daily maintenance", f"{per} coins charged for {len(names)} bot(s). Balance: {n} coins." + (f" Low balance: about {n // per} day(s) left. Buy coins so your bots don't pause." if n < per * 3 else ""))
+    day, stat = run_billing("cron")
     remind_deposits()
     alert(f"Billing {day}: {stat['charged']} coins charged, {stat['paused']} paused, {stat['deleted']} deleted.")
     return jsonify(stat)
@@ -1075,7 +1137,8 @@ def admin(action):
         c = credits()
         return jsonify(users=db("LLEN", "users"), bots=counts, revenue=sorted(daily.items())[-14:], total=sum(daily.values()), credits=c,
                        paused=bool(db("GET", "paused")), log=[json.loads(x) for x in db("LRANGE", "adminlog", 0, 7) or []], totp=bool(clean("ADMIN_TOTP_SECRET")), margin=margin(), mail=mail_on(), sms=sms_on(),
-                       deposits_pending=len(pend), deposits_old=sum(1 for x in pend if now() - x["ts"] > 21600), last_backup=int(db("GET", "lastbackup") or 0))
+                       deposits_pending=len(pend), deposits_old=sum(1 for x in pend if now() - x["ts"] > 21600), last_backup=int(db("GET", "lastbackup") or 0),
+                       lastbill=load("lastbill"), cron_secret=bool(clean("CRON_SECRET")), billed_today=bool(db("GET", "billdone:" + today())))
     if action == "users":
         users = mload("user:", db("LRANGE", "users", 0, 199) or [])
         wallets = db("MGET", *["wallet:" + u["id"] for u in users]) if users else []
@@ -1087,10 +1150,14 @@ def admin(action):
         return jsonify([{**x, "currency": x.get("currency", "KES"), "suggest": suggest_coins(x)} for x in mload("dep:", db("LRANGE", "deposits", 0, 99) or [])])
     if action == "settings":
         return jsonify(notice=db("GET", "notice") or "", support=db("GET", "support") or "", reviews=[json.loads(x) for x in db("LRANGE", "allreviews", 0, 29) or []],
-                       announcements=[json.loads(x) for x in db("LRANGE", "announcements", 0, 9) or []],
+                       announcements=[{**a, "id": ann_id(a)} for a in (json.loads(x) for x in db("LRANGE", "announcements", 0, 9) or [])],
                        pay=payinfo(), tiers=tiers_text(), legal={k: legal_text(k) for k in LEGAL},
                        promos=[{"code": k, **json.loads(v), "left": int(db("GET", "promoleft:" + k) or 0)} for k, v in list(hmap("promolist").items())[:30]],
                        helpers=sorted(hmap("helpers")), audit=[json.loads(x) for x in db("LRANGE", "audit", 0, 39) or []])
+    if action == "billnow":
+        db("LPUSH", "audit", json.dumps({"ts": now(), "who": session.get("who", "owner"), "action": action, "target": ""})); db("LTRIM", "audit", 0, 199)
+        day, stat = run_billing("admin")
+        return jsonify(ok=True, stat=stat, day=day)
     msg = None
     if action not in READS: db("LPUSH", "audit", json.dumps({"ts": now(), "who": session.get("who", "owner"), "action": action, "target": clip(d.get("id") or d.get("code") or d.get("username") or "", 30)})); db("LTRIM", "audit", 0, 199)
     if action in ("adjust", "ban", "unban", "resetpw"):
@@ -1120,7 +1187,7 @@ def admin(action):
     elif action == "announce":
         title, text = clip(d.get("title"), 80), clip(d.get("text"), 500)
         if not title or not text: raise Fail("Add a title and a message.")
-        db("LPUSH", "announcements", json.dumps({"ts": now(), "title": title, "text": text, "to": d.get("to") if d.get("to") in COUNTRIES else "all"})); db("LTRIM", "announcements", 0, 49)
+        db("LPUSH", "announcements", json.dumps({"id": secrets.token_hex(4), "ts": now(), "title": title, "text": text, "to": d.get("to") if d.get("to") in COUNTRIES else "all"})); db("LTRIM", "announcements", 0, 49)
     elif action == "promo":
         code, n, uses = norm(d.get("code")), whole(d.get("coins"), 0, 5000), whole(d.get("uses") or 1, 0, 10000)
         if len(code) < 3: raise Fail("Enter a code of at least 3 letters or numbers, for example WELCOME.")
@@ -1162,6 +1229,13 @@ def admin(action):
     elif action == "seed":
         have = {x["repo"] for x in load("extra") or []}
         save("extra", (load("extra") or []) + [{"id": "x" + secrets.token_hex(4), "extra": True, "node": "24", **a} for a in APPS if a["repo"] not in have])
+    elif action == "ann_del":   # removes an update for every user
+        i = clip(d.get("id"), 20)
+        for raw in db("LRANGE", "announcements", 0, 49) or []:
+            if ann_id(json.loads(raw)) == i: db("LREM", "announcements", 0, raw); break
+        else: raise Fail("Update not found.", 404)
+    elif action == "notes_clear":   # clears one user's personal notifications
+        db("DEL", "notes:" + clip(d.get("id"), 20))
     elif action == "reseller":
         u = load("user:" + clip(d.get("id"), 20))
         bn, cm = whole(d.get("bonus") or 0, 0, 50), whole(d.get("commission") or 0, 0, 50)
@@ -1265,6 +1339,7 @@ def export():
 _trk = {}
 @app.post("/api/track")
 def track():
+    maybe_bill_safe()
     d, k = body(), (ip(), now() // 60)
     if len(_trk) > 5000: _trk.clear()
     _trk[k] = _trk.get(k, 0) + 1
