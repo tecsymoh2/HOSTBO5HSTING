@@ -10,7 +10,7 @@ pre{white-space:pre-wrap;word-break:break-word;max-height:320px;overflow:auto}
 </style>{% block style %}{% endblock %}</head><body>
 <script>
 const $=id=>document.getElementById(id);
-async function api(url,data){try{const sig=AbortSignal.timeout?AbortSignal.timeout(30000):undefined;const r=await fetch(url,data===undefined?{signal:sig}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data),signal:sig});const j=await r.json().catch(()=>({}));if(!r.ok)throw Error(j.error||`Request failed (status ${r.status})`);return j}catch(e){if(e.name=="TimeoutError"||e.name=="AbortError")throw Error("The network is slow. Please try again.");if(e instanceof TypeError)throw Error("Cannot reach the server. Check your internet and try again.");throw e}}
+async function api(url,data){try{const sig=AbortSignal.timeout?AbortSignal.timeout(30000):undefined;const r=await fetch(url,data===undefined?{signal:sig}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data),signal:sig});const j=await r.json().catch(()=>({}));if(!r.ok)throw Object.assign(Error(j.error||`Request failed (status ${r.status})`),{data:j});return j}catch(e){if(e.name=="TimeoutError"||e.name=="AbortError")throw Error("The network is slow. Please try again.");if(e instanceof TypeError)throw Error("Cannot reach the server. Check your internet and try again.");throw e}}
 function el(tag,text,parent){const e=document.createElement(tag);e.textContent=text||"";if(parent)parent.append(e);return e}
 </script>
 {% block main %}{% endblock %}</body></html>
