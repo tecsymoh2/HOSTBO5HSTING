@@ -13,6 +13,6 @@
 1. In the Neon Console, open your project, turn on Auth, and copy the Auth URL (it ends in /auth).
 2. In Vercel set NEON_AUTH_BASE_URL to that URL, and set SITE_URL to your live address (for example https://your-site.vercel.app).
 3. In Neon Console > Auth > Configuration, add your live address (and your custom domain, if any) to the trusted origins. Without this, sign-up fails with a message about the website address.
-4. Choose in Neon whether email verification is required. Neon sends the verification and password-reset emails.
+4. In Neon Console > Auth > Configuration, turn on Verify at sign-up and choose Verification code as the verification method. This makes Neon email 6-digit codes (and send one automatically at sign-up). Password reset also uses codes.
 5. Redeploy and open /api/health while signed in to admin: neon_auth should say HTTP 200.
 6. Without NEON_AUTH_BASE_URL the site uses its built-in sign-in, so nothing breaks if you remove it.
