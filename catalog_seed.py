@@ -1,4 +1,4 @@
-"""Approved Martian Host apps (from the API docs page). Buyers fill `keys`; `fixed` values are sent automatically."""
+
 def A(name, repo, desc="", keys=(), fixed=None, prefixes=None):
     hints = {}
     for k in keys:
