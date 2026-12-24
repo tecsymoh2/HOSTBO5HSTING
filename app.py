@@ -1,5 +1,5 @@
 """BOT HOST: accounts, coin wallet (1 coin = KES 5), free deploys, daily maintenance billing."""
-import os, json, time, hmac, hashlib, secrets, re, base64, struct
+import os, json, time, hmac, hashlib, secrets, re, base64, struct, math
 from datetime import timedelta
 import requests
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -12,6 +12,11 @@ def cfg_int(name, default):
     v = clean(name)
     return int(v) if v.isdigit() else default
 
+def cfg_float(name, default):
+    try:
+        x = float(clean(name)); return x if x > 0 else default
+    except ValueError: return default
+
 app = Flask(__name__, template_folder="templates")
 app.secret_key = clean("SECRET_KEY") or secrets.token_hex(32)
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SECURE=True, SESSION_COOKIE_SAMESITE="Lax",
@@ -19,7 +24,10 @@ app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SECURE=True, SESS
 MARTIAN = (clean("MARTIAN_BASE_URL") or "https://martianhosting.net").rstrip("/")
 if not MARTIAN.endswith("/api/v1"): MARTIAN += "/api/v1"
 TECHLAND = "https://techland-stk.vercel.app/api/v1"
-COIN_KES, DAILY, GRACE = cfg_int("COIN_KES", 2), 5, 3 * 86400   # 2.5 coins = KES 5, so 1 coin = KES 2; 5 coins/day per running bot; 3 days before deletion
+COIN_KES = cfg_float("KES_PER_3_COINS", 1.5) / 3   # you set the price of 3 coins in Vercel (KES_PER_3_COINS); 1 coin costs a third of that
+DAILY, GRACE = 5, 3 * 86400   # 5 coins a day per running bot; 3 days before a paused bot is deleted
+def kes_for(n): return max(1, math.ceil(n * COIN_KES - 1e-9))   # M-Pesa takes whole shillings, so round up
+def min_topup(): return cfg_int("MIN_TOPUP_COINS", 20)
 
 # ============================== core ==============================
 class Fail(Exception):
@@ -184,7 +192,7 @@ def suggest_coins(dep):
     return n + bonus_for(n, load("user:" + dep["uid"]))
 
 def min_deploy(): return cfg_int("MIN_DEPLOY_COINS", 15)
-PAY_TEXT = ("1. Decide how many coins you want. The price is shown on this page in your own currency (Uganda: UGX, Tanzania: TZS).\n"
+PAY_TEXT = ("1. Decide how much you want to pay in your own currency (Uganda: UGX, Tanzania: TZS). The form below shows how many coins that gives you.\n"
             "2. Send the amount to our M-Pesa Kenya or Airtel Money Kenya number below. In Uganda or Tanzania, use your mobile money app's send-money-to-Kenya (international transfer) option and check the fees first.\n"
             "3. Take a screenshot of the payment confirmation message.\n"
             "4. Fill in the form below: attach the screenshot, enter the amount you sent in your currency, your email or username, your active WhatsApp number and a short message.\n"
@@ -701,7 +709,7 @@ def icon(iid):
 
 def build_status():
     paused, reason = sales_state()
-    return dict(paused=paused, reason=reason, support=db("GET", "support") or "", notice=db("GET", "notice") or "", daily=DAILY, coin_kes=COIN_KES, max_bots=cfg_int("MAX_BOTS", 5), grace_days=GRACE // 86400, tiers=tiers(), mail=mail_on(), sms=sms_on(), pay=payinfo(), min_deploy=min_deploy(), rates=rates(), currency=CURRENCY, auth="neon" if neon_on() else "local")
+    return dict(paused=paused, reason=reason, support=db("GET", "support") or "", notice=db("GET", "notice") or "", daily=DAILY, coin_kes=round(COIN_KES, 4), min_topup=min_topup(), max_bots=cfg_int("MAX_BOTS", 5), grace_days=GRACE // 86400, tiers=tiers(), mail=mail_on(), sms=sms_on(), pay=payinfo(), min_deploy=min_deploy(), rates=rates(), currency=CURRENCY, auth="neon" if neon_on() else "local")
 
 @app.get("/api/status")
 def status(): return public_json(cached("status", 30, build_status), 15)
@@ -894,16 +902,17 @@ def topup():
     u = me(); limit("topup", 5, 600, u["id"])
     if u.get("country", "KE") != "KE": raise Fail("M-Pesa STK push works in Kenya only. Please use the manual deposit form below.")
     d = body()
-    n = whole(d.get("coins"), 10, 5000)
+    n = whole(d.get("coins"), min_topup(), 5000)
     phone = re.sub(r"[\s-]", "", str(d.get("phone", "")))
-    if not n: raise Fail("Choose between 10 and 5000 coins.")
+    if not n: raise Fail(f"Choose between {min_topup()} and 5000 coins.")
     if not re.fullmatch(r"(\+?254|0)[17]\d{8}", phone): raise Fail("Enter a valid M-Pesa number.")
+    amt = kes_for(n)
     tid = secrets.token_urlsafe(10)
     res = call(TECHLAND, "TECHLAND_KEY", "POST", "/payments", headers={"Idempotency-Key": "T" + tid},
-               json={"phone": phone, "amount": n * COIN_KES, "reference": "BOTHOST", "external_ref": "T" + tid})
-    save("topup:" + tid, {"id": tid, "uid": u["id"], "coins": n, "bonus": bonus_for(n, u), "amount": n * COIN_KES, "payment": res["id"], "status": "pending", "ts": now()})
+               json={"phone": phone, "amount": amt, "reference": "BOTHOST", "external_ref": "T" + tid})
+    save("topup:" + tid, {"id": tid, "uid": u["id"], "coins": n, "bonus": bonus_for(n, u), "amount": amt, "payment": res["id"], "status": "pending", "ts": now()})
     db("LPUSH", "utopups:" + u["id"], tid)
-    return jsonify(ok=True, amount=n * COIN_KES)
+    return jsonify(ok=True, amount=amt)
 
 @app.post("/api/wallet/promo")
 def promo():
@@ -1381,7 +1390,7 @@ def receipt(rid):
 
 # ============================== pages ==============================
 LEGAL = {
- "terms": ("Terms of service", [f"Deploying a bot is free, but you need at least {cfg_int('MIN_DEPLOY_COINS', 15)} coins in your wallet to start one. Each running bot costs 5 coins per day, charged at 00:01 Nairobi time. 2.5 coins = KES 5 (1 coin = KES {COIN_KES}). In Uganda and Tanzania prices are shown in UGX and TZS at the rate we set.",
+ "terms": ("Terms of service", [f"Deploying a bot is free, but you need at least {cfg_int('MIN_DEPLOY_COINS', 15)} coins in your wallet to start one. Each running bot costs 5 coins per day, charged at 00:01 Nairobi time. 3 coins cost KES {COIN_KES * 3:g}. In Uganda and Tanzania coins are paid for in UGX and TZS at the rate we set.",
    "If your wallet cannot cover the charge, your bot is paused. A paused bot is deleted after 3 days unless you add coins.",
    "You are responsible for the apps you deploy and the settings you provide. Do not use bots for spam, fraud or abuse. We may suspend accounts that do.",
    "Service is provided as is. We may change prices or features with notice on this site."]),
