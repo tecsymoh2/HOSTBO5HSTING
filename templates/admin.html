@@ -6,7 +6,7 @@
 <script>
 let ROLE="owner";const OWNER_TABS=["overview","analytics","users","deposits","bots","apps","tickets","settings"];let TABS=OWNER_TABS;const setRole=r=>{ROLE=r;TABS=r=="owner"?OWNER_TABS:["deposits","tickets","users"]};let cur="overview",editId=null,Q="";
 const act=async(a,d)=>{try{return await api("/api/admin/"+a,d||{})}catch(e){alert(e.message);return null}};
-const go=(a,d,msg)=>async()=>{const r=await act(a,typeof d=="function"?d():d);if(r){if(r.password)r.password.startsWith("Reset email")?alert(r.password):prompt("New temporary password (copy it):",r.password);if(msg)alert(msg);show(cur)}};
+const go=(a,d,msg)=>async()=>{const r=await act(a,typeof d=="function"?d():d);if(r){if(r.password)r.password.startsWith("Reset email")?alert(r.password):prompt("New temporary password (copy it):",r.password);if(r.note)alert(r.note);if(msg)alert(msg);show(cur)}};
 function rows(p,items,label,acts){items.forEach(x=>{const d=el("div","",p);d.className="item";el("p",label(x),d);acts(x).forEach(([n,f])=>el("button",n,d).onclick=()=>f(x))});if(!items.length)el("p","Nothing here yet.",p)}
 const sec=(b,t)=>{const s=el("section","",b);el("h2",t,s);return s};
 const inp=(p,id,ph,tag="input")=>{const i=el(tag,"",p);i.id=id;i.placeholder=ph;return i};
