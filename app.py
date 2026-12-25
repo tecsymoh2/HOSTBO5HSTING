@@ -96,14 +96,20 @@ def mload(prefix, ids):
     raws = db("MGET", *[prefix + i for i in ids]) if ids else []
     return [json.loads(r) for r in raws or [] if r]
 
+DEV_ERRORS = {"NOT_APPROVED_DEVELOPER": "Your Martian account is not an approved developer yet. Apply on the Martian dashboard first.",
+              "OWNERSHIP_NOT_PROVEN": "Martian could not find cx-platform.json with your code on the main or master branch of that repository.",
+              "PREFLIGHT_FAILED": "Martian's checks failed for this repository. Open the Martian dashboard preflight to see why."}
+
 def call(base, key, method, path, **kw):
     r = requests.request(method, base + path, timeout=20, headers={"Authorization": "Bearer " + clean(key), **kw.pop("headers", {})}, **kw)
     try: data = r.json()
     except ValueError:
         raise Fail(f"{'Martian Host' if base == MARTIAN else 'TechLand'} sent a web page instead of data (status {r.status_code}). Check the API address.", 502)
     if not r.ok:
-        msg = (data.get("error") or data.get("message")) if isinstance(data, dict) else None
-        raise Fail(str(msg or f"Request failed ({r.status_code})"), 502)
+        dd = data if isinstance(data, dict) else {}
+        code = str(dd.get("code") or dd.get("errorCode") or "")
+        raise Fail(DEV_ERRORS.get(code) or str(dd.get("error") or dd.get("message") or f"Request failed ({r.status_code})"), 502,
+                   ack_required=bool(dd.get("appJsonAckRequired")), upstream_status=r.status_code)
     return data
 def martian(method, path, optional=False, **kw):
     if optional:   # logs and progress checks back off first, so billing and deploys always have room under Martian's 30 requests a minute
@@ -1094,6 +1100,10 @@ def bill_user(u):
 def cron():
     cron_auth()
     day, stat = run_billing("cron")
+    rw = runway()
+    if rw["days"] is not None and rw["days"] <= 3 and db("SET", "runwaywarn:" + day, 1, "NX", "EX", 172800):
+        alert(f"Martian balance is low: {rw['coins']} coins covers about {rw['days']} day(s) for {rw['running']} running bot(s). Top up your Martian account.")
+    if rw["debt"] and db("SET", "debtwarn:" + day, 1, "NX", "EX", 172800): alert(f"Your Martian account has an outstanding debt of {rw['debt']} coins.")
     remind_deposits()
     alert(f"Billing {day}: {stat['charged']} coins charged, {stat['paused']} paused, {stat['deleted']} deleted.")
     return jsonify(stat)
@@ -1102,7 +1112,7 @@ def cron():
 def admin_ok(): return session.get("admin", 0) > now()
 def role(): return session.get("role", "owner")
 HELPER_OK = {"whoami", "deposits", "dep_ok", "dep_no", "tickets", "treply", "tclose", "users", "logout"}
-READS = {"whoami", "overview", "analytics", "users", "bots", "apps", "tickets", "deposits", "settings"}
+READS = {"dev_list", "whoami", "overview", "analytics", "users", "bots", "apps", "tickets", "deposits", "settings"}
 
 @app.post("/api/admin/login")
 def admin_login():
@@ -1126,6 +1136,31 @@ def admin_apps():
 
 def clip(v, n=200): return str(v or "")[:n]
 
+def audit_log(action, target=""):
+    db("LPUSH", "audit", json.dumps({"ts": now(), "who": session.get("who", "owner"), "action": action, "target": clip(target, 30)})); db("LTRIM", "audit", 0, 199)
+
+def rows_of(x):
+    if isinstance(x, list): return [i for i in x if isinstance(i, dict)]
+    if isinstance(x, dict):
+        for v in x.values():
+            got = rows_of(v)
+            if got: return got
+    return []
+
+def martian_balance():
+    try:
+        a = martian("GET", "/account")
+        return {"coins": find(a, "spendableCoins", "coins"), "debt": find(a, "outstandingDebt") or 0}
+    except (Fail, requests.RequestException): return {"coins": None, "debt": 0}
+
+def runway():
+    """How long your Martian balance lasts at today's number of running bots."""
+    acct = cached("macct", 120, martian_balance)
+    running = sum(1 for b in mload("bot:", db("LRANGE", "allbots", 0, -1) or []) if b["status"] in ("running", "deploying"))
+    per, coins_ = running * DAILY, acct.get("coins")
+    return {"coins": coins_, "debt": acct.get("debt") or 0, "running": running, "per_day": per,
+            "days": int(coins_ // per) if per and isinstance(coins_, (int, float)) else None}
+
 @app.post("/api/admin/<action>")
 def admin(action):
     if not admin_ok(): raise Fail("Sign in first.", 401)
@@ -1147,7 +1182,7 @@ def admin(action):
         return jsonify(users=db("LLEN", "users"), bots=counts, revenue=sorted(daily.items())[-14:], total=sum(daily.values()), credits=c,
                        paused=bool(db("GET", "paused")), log=[json.loads(x) for x in db("LRANGE", "adminlog", 0, 7) or []], totp=bool(clean("ADMIN_TOTP_SECRET")), margin=margin(), mail=mail_on(), sms=sms_on(),
                        deposits_pending=len(pend), deposits_old=sum(1 for x in pend if now() - x["ts"] > 21600), last_backup=int(db("GET", "lastbackup") or 0),
-                       lastbill=load("lastbill"), cron_secret=bool(clean("CRON_SECRET")), billed_today=bool(db("GET", "billdone:" + today())))
+                       lastbill=load("lastbill"), martian=runway(), cron_secret=bool(clean("CRON_SECRET")), billed_today=bool(db("GET", "billdone:" + today())))
     if action == "users":
         users = mload("user:", db("LRANGE", "users", 0, 199) or [])
         wallets = db("MGET", *["wallet:" + u["id"] for u in users]) if users else []
@@ -1163,6 +1198,37 @@ def admin(action):
                        pay=payinfo(), tiers=tiers_text(), legal={k: legal_text(k) for k in LEGAL},
                        promos=[{"code": k, **json.loads(v), "left": int(db("GET", "promoleft:" + k) or 0)} for k, v in list(hmap("promolist").items())[:30]],
                        helpers=sorted(hmap("helpers")), audit=[json.loads(x) for x in db("LRANGE", "audit", 0, 39) or []])
+    if action == "dev_list":
+        have = {x["repo"] for x in load("extra") or []}
+        items = [{"id": find(r, "id"), "repo": str(find(r, "repoUrl", "repo_url", "repo") or ""), "name": str(find(r, "displayName", "display_name", "name") or ""),
+                  "status": str(find(r, "status") or "").lower(), "reason": str(find(r, "rejectionReason", "rejection_reason", "reason") or ""),
+                  "description": str(find(r, "description") or "")} for r in rows_of(martian("GET", "/developer/bot-requests"))]
+        return jsonify(items=[{**i, "in_store": i["repo"].rstrip("/") in have} for i in items])
+    if action == "dev_start":
+        repo = clip(d.get("repo"), 200).strip().rstrip("/")
+        if not re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+", repo): raise Fail("Enter the GitHub link of your bot, like https://github.com/you/your-bot")
+        limit("devapi", 20, 3600, "admin"); audit_log("dev_start", repo[-30:])
+        code = find(martian("POST", "/developer/bot-requests/start", json={"repoUrl": repo}), "code", "ownershipCode", "ownership_code")
+        if not code: raise Fail("Martian did not return a code. Check that your account is an approved developer.")
+        return jsonify(ok=True, code=str(code), file="cx-platform.json", content=json.dumps({"code": str(code)}), minutes=30)
+    if action == "dev_submit":
+        repo, code, name = clip(d.get("repo"), 200).strip().rstrip("/"), clip(d.get("code"), 80).strip(), clip(d.get("name"), 80).strip()
+        if not re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+", repo) or not code or not name: raise Fail("Enter the repository link, your ownership code and a display name.")
+        payload = {"repoUrl": repo, "code": code, "displayName": name, "processType": "worker" if d.get("processType") == "worker" else "web"}
+        if clip(d.get("description"), 500).strip(): payload["description"] = clip(d.get("description"), 500).strip()
+        for k, field in (("pair", "pairCodeUrl"), ("contact", "contactUrl"), ("tutorial", "tutorialUrl")):
+            v = clip(d.get(k), 300).strip()
+            if v and not v.startswith("https://"): raise Fail(f"The {k} link must start with https://")
+            if v: payload[field] = v
+        if d.get("ack"): payload["appJsonAcknowledged"] = True
+        limit("devapi", 20, 3600, "admin"); audit_log("dev_submit", repo[-30:])
+        res = martian("POST", "/developer/bot-requests", json=payload)
+        return jsonify(ok=True, id=find(res, "id"), status=str(find(res, "status") or "pending"))
+    if action == "dev_add":
+        e = make_app({"name": clip(d.get("name"), 60) or clip(d.get("repo"), 200).rstrip("/").split("/")[-1], "repo": clip(d.get("repo"), 200).rstrip("/"), "description": clip(d.get("description"), 300)})
+        if any(x["repo"] == e["repo"] for x in load("extra") or []): raise Fail("This app is already in your store.")
+        save("extra", (load("extra") or []) + [e]); audit_log("dev_add", e["repo"][-30:]); uncache()
+        return jsonify(ok=True, note="Added to your store. Open the Apps tab to choose what buyers must fill in.")
     if action == "billnow":
         db("LPUSH", "audit", json.dumps({"ts": now(), "who": session.get("who", "owner"), "action": action, "target": ""})); db("LTRIM", "audit", 0, 199)
         day, stat = run_billing("admin")
