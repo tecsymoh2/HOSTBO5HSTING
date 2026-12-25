@@ -14,8 +14,9 @@ APPS = [
    {"PREFIX": ".", "BOT_NAME": "BATMAN MD", "NEWSLETTER_JID": "120363367299421766@newsletter", "NEWSLETTER_NAME": "BATMAN MD"}),
  A("Vesper-Xmd", "https://github.com/Kevintech-hub/Vesper-Xmd", "Advanced automation WhatsApp bot from Uganda."),
  A("Nexus-MD", "https://github.com/devwhitewizard/nexus-v1md", "Multi-functional WhatsApp automation bot with smart tools and utilities."),
+ A("HAYWHY_MDXV2", "https://github.com/HayMosh1116/HAYWHY_BOTV2", "HAYMOSH MDX: powerful WhatsApp automation and integration with enhanced security and reliability.", ["OWNER_NUMBER"]),
  A("Savage Tech", "https://github.com/tysavage163/Savage-Tech", "Multi-purpose WhatsApp bot with AI chat, media downloading, audio effects and group management.", ["SESSION_ID"]),
- A("ULTRA GURU MD", "https://github.com/GuruhTech/ULTRA-GURU", "Multi-device WhatsApp bot by GURUTECH: AI chat, downloaders, group tools, stickers and games.", ["SESSION", "OWNER_NUMBER"]),
+ A("ULTRA GURU MD", "https://github.com/GuruhTech/ULTRA-GURU", "Multi-device WhatsApp bot by GURUTECH: AI chat, downloaders, group tools, stickers and games.", ["SESSION"], {"DEVICE": "default"}),
  A("June-X Ultra", "https://github.com/Vinpink2/June-Ultra", "JuneX bots.", ["SESSION_ID"]),
  A("WOLFBOT", "https://github.com/WOLVAREX/silentwolf", "Silent Wolf."),
  A("FOXY-BOT", "https://github.com/WOLVAREX/FOXY", "Cunning."),
@@ -43,4 +44,5 @@ APPS = [
    {"PREFIX": ".", "OWNER_NAME": "\u200e\u2068👾𝒟𝐸𝒱-𝐻𝒜𝒴𝒲𝐻𝒴//𝒯𝐸𝒞𝐻🤖\u2069", "DEVELOPER_NUMBER": "2349122761580", "DEVELOPER_ALERTS": "false", "BOT_MODE": "public"}),
  A("PRIMACY-SPX-ULTRA", "https://github.com/Karl-tech665/PRIMACY-SPX-ULTRA", "Multi-session WhatsApp bot with AI, group management, media downloading and automation.", ["SESSION_ID"],
    {"OWNER_NAME": "PRIME", "BOT_MODE": "PUBLIC", "PREFIX": ".", "SESSION_DIR": "./session"}),
+ A("STACY-XMD", "https://github.com/tecsymoh2/STACY-XMD", "Stacy XMD, a lightweight WhatsApp bot.", ["OWNER_NUMBER"], {"PREFIX": ".", "TIMEZONE": "Africa/Nairobi", "STARTUP_MESSAGE": "on"}),
 ]

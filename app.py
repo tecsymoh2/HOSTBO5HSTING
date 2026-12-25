@@ -1167,7 +1167,7 @@ def admin(action):
         db("LPUSH", "audit", json.dumps({"ts": now(), "who": session.get("who", "owner"), "action": action, "target": ""})); db("LTRIM", "audit", 0, 199)
         day, stat = run_billing("admin")
         return jsonify(ok=True, stat=stat, day=day)
-    msg = None
+    msg = note = None
     if action not in READS: db("LPUSH", "audit", json.dumps({"ts": now(), "who": session.get("who", "owner"), "action": action, "target": clip(d.get("id") or d.get("code") or d.get("username") or "", 30)})); db("LTRIM", "audit", 0, 199)
     if action in ("adjust", "ban", "unban", "resetpw"):
         u = load("user:" + clip(d.get("id"), 20))
@@ -1235,9 +1235,16 @@ def admin(action):
         if action in ("hide", "show"): item["hidden"] = action == "hide"
         else: item["featured"] = action == "feature"
         save("settings", saved)
-    elif action == "seed":
-        have = {x["repo"] for x in load("extra") or []}
-        save("extra", (load("extra") or []) + [{"id": "x" + secrets.token_hex(4), "extra": True, "node": "24", **a} for a in APPS if a["repo"] not in have])
+    elif action == "seed":   # adds new approved apps and refreshes the setup fields of ones you already have (your descriptions, icons and links are kept)
+        extra = load("extra") or []; by_repo = {x["repo"]: x for x in extra}; added = updated = 0
+        for app_ in APPS:
+            cur = by_repo.get(app_["repo"])
+            if not cur:
+                extra.append({"id": "x" + secrets.token_hex(4), "extra": True, "node": "24", **app_}); by_repo[app_["repo"]] = extra[-1]; added += 1
+            else:
+                tech = {k: app_[k] for k in ("keys", "hints", "prefixes", "fixed")}
+                if any(cur.get(k) != v for k, v in tech.items()): cur.update(tech); updated += 1
+        save("extra", extra); note = f"Added {added} new app(s). Updated the settings of {updated} existing app(s)."
     elif action == "ann_del":   # removes an update for every user
         i = clip(d.get("id"), 20)
         for raw in db("LRANGE", "announcements", 0, 49) or []:
@@ -1324,7 +1331,7 @@ def admin(action):
     elif action == "logout": session.pop("admin", None)
     else: raise Fail("Unknown action.", 404)
     uncache()
-    return jsonify(ok=True, password=msg)
+    return jsonify(ok=True, password=msg, note=note)
 
 @app.get("/admin/backup.json")
 def backup():
