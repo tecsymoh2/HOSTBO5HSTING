@@ -44,5 +44,58 @@ APPS = [
    {"PREFIX": ".", "OWNER_NAME": "\u200e\u2068👾𝒟𝐸𝒱-𝐻𝒜𝒴𝒲𝐻𝒴//𝒯𝐸𝒞𝐻🤖\u2069", "DEVELOPER_NUMBER": "2349122761580", "DEVELOPER_ALERTS": "false", "BOT_MODE": "public"}),
  A("PRIMACY-SPX-ULTRA", "https://github.com/Karl-tech665/PRIMACY-SPX-ULTRA", "Multi-session WhatsApp bot with AI, group management, media downloading and automation.", ["SESSION_ID"],
    {"OWNER_NAME": "PRIME", "BOT_MODE": "PUBLIC", "PREFIX": ".", "SESSION_DIR": "./session"}),
- A("STACY-XMD", "https://github.com/tecsymoh2/STACY-XMD", "Stacy XMD, a lightweight WhatsApp bot.", ["OWNER_NUMBER"], {"PREFIX": ".", "TIMEZONE": "Africa/Nairobi", "STARTUP_MESSAGE": "on"}),
+A("STACY-XMD", "https://github.com/tecsymoh2/STACY-XMD", "Stacy XMD, a lightweight WhatsApp bot.", ["OWNER_NUMBER"], {"PREFIX": ".", "TIMEZONE": "Africa/Nairobi", "STARTUP_MESSAGE": "on"}),
+A("LEE-TECHBOT-MD",  "https://github.com/leetech254/lee-techbot-md",
+  "botName": "lee-techbot-md",
+  "config": [
+    {
+      "key": "NODE_ENV",
+      "value": "production"
+    },
+    {
+      "key": "BOT_MODE",
+      "value": "private"
+    },
+    {
+      "key": "PREFIX",
+      "value": "."
+    },
+    {
+      "key": "PAIRING_WEB_ENABLED",
+      "value": "manual"
+    },
+    {
+      "key": "HEALTHCHECK_AUTO_PING",
+      "value": "true"
+    },
+    {
+      "key": "HEALTHCHECK_INTERVAL_MS",
+      "value": "1200000"
+    },
+    {
+      "key": "AUTH_DIR",
+      "value": "/tmp/lee-techbot-auth"
+    },
+    {
+      "key": "AUTH_STORE",
+      "value": "postgres"
+    },
+    {
+      "key": "AUTH_STORE_KEY",
+      "value": "leetechbot/production/auth"
+    },
+    {
+      "key": "AUTH_STORE_DEBOUNCE_MS",
+      "value": "2000"
+    },
+    {
+      "key": "AUTH_STORE_RETRIES",
+      "value": "5"
+    },
+    {
+      "key": "AUTH_STORE_RETRY_DELAY_MS",
+      "value": "30000"
+    }
+  ]
+}'
 ]
