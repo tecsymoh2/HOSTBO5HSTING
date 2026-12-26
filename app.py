@@ -825,6 +825,29 @@ def bot_progress(bid):
         except (Fail, requests.RequestException): pass
     return jsonify(out)
 
+def bot_details(b):
+    """Details from Martian for one bot. Setting NAMES and lengths only: the saved values are never passed on."""
+    res = martian("GET", f"/bots/{bot_mid(b)}", optional=True)
+    res = res if isinstance(res, dict) else {}
+    rec = res.get("bot") if isinstance(res.get("bot"), dict) else res.get("data") if isinstance(res.get("data"), dict) else res
+    cfg = rec.get("config") if rec.get("config") is not None else rec.get("envVars", rec.get("env"))
+    items = ([(str(k), v) for k, v in cfg.items()] if isinstance(cfg, dict) else
+             [(str(c.get("key")), c.get("value")) for c in cfg if isinstance(c, dict)] if isinstance(cfg, list) else [])
+    stats = rec.get("stats") if isinstance(rec.get("stats"), dict) else {}
+    url = str(rec.get("herokuAppUrl") or rec.get("appUrl") or rec.get("url") or "")
+    url = url if url.startswith("https://") else ""
+    if url and not b.get("url"): b["url"] = url; save("bot:" + b["id"], b)
+    return {"name": b["name"], "app": b["app"], "status": b["status"], "live_status": str(rec.get("status") or ""), "url": url,
+            "created": str(rec.get("createdAt") or ""), "updated": str(rec.get("updatedAt") or ""),
+            "stats": [{"k": str(k)[:30], "v": str(v)[:40]} for k, v in stats.items() if isinstance(v, (str, int, float, bool))][:8],
+            "settings": [{"key": k[:60], "set": v not in (None, ""), "length": len(str(v)) if v not in (None, "") else 0} for k, v in items][:60]}
+
+@app.get("/api/bots/<bid>/details")
+def bot_details_route(bid):
+    u = me(); b = owned(u, bid); limit("details", 60, 3600, u["id"])
+    if b["status"] not in ("running", "stopped", "paused"): raise Fail("Details are available once the bot is running, stopped or paused.")
+    return jsonify(bot_details(b))
+
 @app.post("/api/bots/<bid>/<action>")
 def bot_action(bid, action):
     u = me(); b = owned(u, bid)
@@ -1198,6 +1221,11 @@ def admin(action):
                        pay=payinfo(), tiers=tiers_text(), legal={k: legal_text(k) for k in LEGAL},
                        promos=[{"code": k, **json.loads(v), "left": int(db("GET", "promoleft:" + k) or 0)} for k, v in list(hmap("promolist").items())[:30]],
                        helpers=sorted(hmap("helpers")), audit=[json.loads(x) for x in db("LRANGE", "audit", 0, 39) or []])
+    if action == "abot_details":
+        b = load("bot:" + clip(d.get("id"), 20))
+        if not b: raise Fail("Bot not found.", 404)
+        audit_log("abot_details", b["name"]); out = bot_details(b); out["owner"] = b.get("owner")
+        return jsonify(out)
     if action == "dev_list":
         have = {x["repo"] for x in load("extra") or []}
         items = [{"id": find(r, "id"), "repo": str(find(r, "repoUrl", "repo_url", "repo") or ""), "name": str(find(r, "displayName", "display_name", "name") or ""),

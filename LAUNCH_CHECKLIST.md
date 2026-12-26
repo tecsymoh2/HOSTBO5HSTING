@@ -21,3 +21,7 @@
 - The scheduled job in vercel.json runs /api/cron. It only works when CRON_SECRET is set in Vercel and vercel.json is on the main branch. Vercel's free plan can start it up to an hour late.
 - As a backup, the first visits after 00:01 also do the billing in small batches, and each user's bots are charged when they open Wallet or My apps. Nobody is charged twice in one day.
 - Admin > Overview shows when billing last ran and has a "Run billing now" button.
+
+## Martian developer tool and balance warning
+- Admin > developer: submit your own bots to Martian's catalog. Your Martian account must already be an approved developer with a verified email.
+- Admin > Overview shows how many days your Martian balance lasts. A Telegram alert is sent from the daily job when it falls to 3 days or less, or if your Martian account has a debt.
