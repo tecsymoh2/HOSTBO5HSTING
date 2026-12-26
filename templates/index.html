@@ -87,7 +87,7 @@ const NAV=[["lib","Apps"],["dash","Overview",1],["bots","My apps",1],["wallet","
 function drawNav(){const n=$("side");n.querySelectorAll("button").forEach(b=>b.remove());NAV.filter(x=>!x[2]||U).forEach(([id,l])=>{const b=el("button",L(l),n);b.id="n-"+id;b.onclick=()=>location.hash="#/"+id;if(id=="notes"&&S.unread)el("span",S.unread,b).className="dot"});if(!U){el("button",L("Sign in"),n).onclick=()=>location.hash="#/auth"}
 $("chip").hidden=!U;$("chip").textContent=U?`◎ ${S.coins} coins`:"";$("chip").onclick=()=>location.hash="#/wallet";$("cta").hidden=!!U;heroSub()}
 async function refresh(){try{const m=await api("/api/me");U=m.user;S=m;if(U&&m.lang&&!window._ls){window._ls=1;LANG=m.lang;applyLang()}drawNav()}catch(e){}}
-const fmt=t=>new Date(t*1000).toLocaleString();
+const fmt=t=>new Date(t*1000).toLocaleString(),fmtD=v=>{const d=new Date(v);return isNaN(d)?v:d.toLocaleString()};
 const PRIV=["dash","deploy","bots","wallet","notes","support","settings"],LOAD={};
 function route(){clearTimeout(timer);let h=(location.hash||"#/lib").slice(2).split("?")[0]||"lib";if(h.startsWith("a/")){const t=all.find(x=>x.id===h.slice(2));if(t){choose(t);return}h="lib"}if(PRIV.includes(h)&&!U)h="auth";track("page",h);if(h=="deploy"&&!sel)h="lib";
 document.querySelectorAll(".view").forEach(v=>v.hidden=v.id!=="v-"+h);document.querySelectorAll("#side button").forEach(b=>b.className=b.id=="n-"+h?"on":"");scrollTo(0,0);LOAD[h]&&LOAD[h]()}
@@ -127,7 +127,7 @@ el("p",`Created ${fmt(b.created)}`+(b.status=="running"?` · ${info.daily||5} co
 if(b.status=="paused"){el("div","Paused: your wallet ran out of coins. Add coins and it resumes by itself. It will be deleted in "+Math.max(0,Math.ceil((b.delete_at*1000-Date.now())/36e5))+" hours.",c).className="warn"}
 if(b.status=="failed")el("div","This deployment did not start. Use Redeploy and double-check your settings.",c).className="warn";
 if(b.status=="deploying"){c.dataset.dep=b.id;const sg=el("div","",c);sg.className="stg";STG.forEach((s,i)=>el("span",s,sg).className=i==0?"cur":"");el("div","",el("div","",c)).parentNode.className="bar";const pm=el("p","Starting…",c);pm.className="pm hint";el("pre","",c).className="pl"}
-const r=el("div","",c);r.className="row";const logs=el("div","",c);logs.hidden=true;const rd=el("div","",c);rd.hidden=true;
+const r=el("div","",c);r.className="row";const logs=el("div","",c);logs.hidden=true;const rd=el("div","",c);rd.hidden=true;const det=el("div","",c);det.hidden=true;
 const btn=(l,f,g)=>{const x=el("button",L(l),r);if(g)x.className="ghost";x.onclick=f;return x};
 const lp=el("pre","",logs);lp.className="logs";const lr=el("div","",logs);lr.className="row";const al=document.createElement("label");const cb=document.createElement("input");cb.type="checkbox";cb.style.width="auto";al.append(cb," Auto-refresh");lr.append(al);const ln=el("select","",lr);[50,100,200].forEach(n=>el("option",n+" lines",ln).value=n);ln.value=100;
 const fetchLogs=async()=>{clearTimeout(logT);await botAct(b,"logs",lp,{lines:+ln.value});if(cb.checked&&!logs.hidden&&document.body.contains(c)&&++logN<15)logT=setTimeout(fetchLogs,20000)};
@@ -138,6 +138,11 @@ const nd=el("select","",rd);["24","26","22","20","18"].forEach(v=>el("option","N
 el("button","Redeploy now",rd).onclick=async function(){this.disabled=true;try{const config={};Object.entries(inp).forEach(([k,i])=>config[k]=i.value);await api(`/api/bots/${b.id}/redeploy`,{config,nodeVersion:nd.value});T("Redeploying…");LOAD.bots()}catch(e){T(e.message)}this.disabled=false};
 if(b.url&&b.status=="running")btn("Open app",()=>open(b.url,"_blank","noopener"),1);
 if(["running","stopped","paused"].includes(b.status))btn("Logs",()=>{logs.hidden=!logs.hidden;if(!logs.hidden){logN=0;fetchLogs()}},1);
+if(["running","stopped","paused"].includes(b.status))btn("Details",async()=>{det.hidden=!det.hidden;if(det.hidden)return;det.replaceChildren();el("p","Loading…",det);try{const x=await api(`/api/bots/${b.id}/details`);det.replaceChildren();
+[["Status",x.live_status||x.status],["Created",x.created&&fmtD(x.created)],["Last update",x.updated&&fmtD(x.updated)],...x.stats.map(s=>[s.k,s.v])].filter(r=>r[1]).forEach(([k,v])=>el("div",k+": "+v,det).className="hint");
+if(x.url){const a=el("a","Open the bot's web page",det);a.href=x.url;a.target="_blank";a.rel="noopener"}
+el("h4","Settings on this bot",det);x.settings.forEach(s=>el("div",s.key+" — "+(s.set?"set ("+s.length+" characters)":"empty"),det).className="hint");if(!x.settings.length)el("div","None reported",det).className="hint";
+el("p","For your safety the values are hidden. To change a setting, use Redeploy.",det).className="hint"}catch(e){det.hidden=true;T(e.message)}},1);
 if(b.status=="running"){btn("Restart",()=>botAct(b,"restart"),1);btn("Stop",()=>botAct(b,"stop"),1)}
 if(["stopped","paused"].includes(b.status))btn("Start",()=>botAct(b,"start"));
 if(["running","stopped","paused","failed"].includes(b.status))btn("Redeploy",()=>{rd.hidden=!rd.hidden},1);
